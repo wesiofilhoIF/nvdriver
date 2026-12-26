@@ -339,7 +339,8 @@ pub const fn hold_end_faults(
     }
 }
 
-/// Consecutive failed attempts to apply an emergency thermal or power-cap clock reduction
+/// Consecutive retriable failures (such as unsent or skipped moves; failed sent emergency
+/// reductions release immediately) to apply an emergency thermal or power-cap clock reduction
 /// before escalating to a safety fault.
 pub const MAX_EMERGENCY_FAILURES: u8 = 3;
 
@@ -348,7 +349,8 @@ pub const fn is_safety_reduction(from: usize, to: usize, safety_ceiling: usize) 
     to < from && from > safety_ceiling
 }
 
-/// Consecutive failed attempts to apply an emergency thermal or power-cap clock reduction.
+/// Consecutive retriable failures (such as unsent or skipped moves; failed sent emergency
+/// reductions release immediately) to apply an emergency thermal or power-cap clock reduction.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct EmergencyBudget {
     failures: u8,

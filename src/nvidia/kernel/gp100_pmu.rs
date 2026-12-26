@@ -476,9 +476,10 @@ pub(crate) mod note {
     pub const RUNG: u32 = 0x4c47_03c5;
     /// After each move's clock request (before the voltage request when the clocks go first):
     /// the rung, the ms from the clock request's answer to the counter's arrival (u32::MAX: it
-    /// did not arrive within `ARRIVAL_MS`, and a voltage request after it is not sent), the
-    /// last 0x1000 kHz, the samples, the lowest and the highest sample within 1 % of the rung's
-    /// clock (0, 0: none). `RUNG_WATCH` follows when it did not arrive.
+    /// did not arrive within `ARRIVAL_MS`, and a voltage request after it is not sent unless
+    /// downward `ClockFirst` `Droop` sends it in `finish_down_droop`), the last 0x1000 kHz,
+    /// the samples, the lowest and the highest sample within 1 % of the rung's clock (0, 0:
+    /// none). `RUNG_WATCH` follows when it did not arrive.
     pub const RUNG_ARRIVAL: u32 = 0x4c47_03c6;
     /// A move refused by the hard limits (`gp100_ladder::Refused::code`), then the rung.
     pub const RUNG_REFUSED: u32 = 0x4c47_03c7;
@@ -566,23 +567,26 @@ pub(crate) mod note {
     pub const LIMIT_MOVE: u32 = 0x4c47_03d6;
     /// After that move, 4 values: the rung moved to, the outcome (`gp100_ladder::Outcome` as
     /// 0 arrived, 1 not arrived, 2 rails, 3 not sent; 4 an error or a guard trip during the
-    /// move; 5 a move up taken as arrived, held low, after `RUNG_HELD_LOW`), the ms the move
+    /// move; 5 a limit move taken as arrived, held low, after `RUNG_HELD_LOW`), the ms the move
     /// took (under the node lock), the rung the card is at. Not arrived or rails on a move
-    /// up, not arrived on a move down: `LIMIT_BACK` follows. Rails on a move down:
-    /// `HOLD_END` (reason 4) follows, the plan walked down to rung 0 and stopped holding. Not
-    /// sent: the card stays at the rung it held, and the same rung is not tried again until
-    /// the limit changes or `LIMIT_EXPIRED` (600 s).
+    /// up, not arrived on a non-emergency move down: `LIMIT_BACK` follows. Rails on a move
+    /// down, or not arrived on an emergency move down (descends from `from` without
+    /// `LIMIT_BACK`): `HOLD_END` (reason 4) follows, the plan walked down to rung 0 and
+    /// stopped holding. Not sent: for a non-emergency move, the card stays at the rung it held
+    /// and the same rung is not tried again until the limit changes or `LIMIT_EXPIRED` (600 s).
     pub const LIMIT_DONE: u32 = 0x4c47_03d7;
     /// The limit asks for a move that is not made now, 3 values, noted once per reason and
     /// rung: the reason (1 controllers on, 2 the transport not ready or failed, 3 no request
     /// buffer), the rung held, the rung the limit allows.
     pub const LIMIT_SKIPPED: u32 = 0x4c47_03d8;
-    /// After a limit move that was sent and did not arrive (`LIMIT_DONE` outcome 1, or 2 on a
-    /// move up), the checked move back to the rung held before (clocks first after a move up,
-    /// voltage first after a move down), 4 values: the rung that failed, the outcome of the
-    /// move back (as `LIMIT_DONE`), the ms since the failed move started, the rung the card is
-    /// at. Outcome 0: that rung is held, and the failed rung is not tried again until the
-    /// limit changes or `LIMIT_EXPIRED` (600 s). Any other: `HOLD_END` (reason 4) follows.
+    /// After a non-emergency limit move that was sent and did not arrive (`LIMIT_DONE` outcome
+    /// 1 on a move up or non-emergency move down, or 2 on a move up; failed sent emergency
+    /// downward moves release directly instead), the checked move back to the rung held before
+    /// (clocks first after a move up, voltage first after a move down), 4 values: the rung
+    /// that failed, the outcome of the move back (as `LIMIT_DONE`), the ms since the failed
+    /// move started, the rung the card is at. Outcome 0: that rung is held, and the failed rung
+    /// is not tried again until the limit changes or `LIMIT_EXPIRED` (600 s). Any other:
+    /// `HOLD_END` (reason 4) follows.
     pub const LIMIT_BACK: u32 = 0x4c47_03d9;
     /// Idle clocks (`gp100_pmu_idle_s`): no engine worked for the idle time, the target is
     /// rung 0 now (`LIMIT_MOVE` and `LIMIT_DONE` follow at once, in the same tick), 4 values:
@@ -613,19 +617,22 @@ pub(crate) mod note {
     /// `gp100_move_watch::GAP_MAX_MS` between two samples (the node lock was busy), the
     /// longest gap in ms. Nothing else changes.
     pub const RUNG_WATCH: u32 = 0x4c47_03de;
-    /// A limit move up taken as arrived although its clock stayed just under the rung
-    /// (`gp100_held_low`: either `Low`, where the two rungs have the same rails, every request
-    /// and sample answered 0, the watch ran its full time, and every sample was steady between
-    /// the origin's clock less 0.2 % and the target's clock less 0.2 %; or `Droop`, where a
-    /// limit move up under NAFLL load droop answered 0 on every request and sample, saw no 0
-    /// sample, ran its full time, and its tail run of at least `MIN_SAMPLES` samples settled
-    /// within `[droop_floor, target + 0.2 %]` with peak-to-peak jitter at most `0.5 %`), right
-    /// after `RUNG_WATCH`, `MOVE_MISSED` and the `POINT_RAILS` that read both rails at their
-    /// targets, 7 values: the rung, the origin rung's GPC clock, the rung's GPC clock (kHz),
-    /// the lowest and highest sample (kHz) of the full span (`Low`) or steady tail (`Droop`),
-    /// the sample count, and the rule kind (1 same rails `Low`, 2 NAFLL load droop `Droop`).
-    /// `LIMIT_DONE` follows with outcome 5: the card holds the rung, no way back, no lowered
-    /// ceiling, the failed-moves-up count unchanged.
+    /// A limit move taken as arrived although its clock stayed just under the rung
+    /// (`gp100_held_low`, stock divergence SD-93: `Low`, an upward move where the two rungs
+    /// have the same rails, every request and sample answered 0, the watch ran its full time,
+    /// and every sample was steady between the origin's clock less 0.2 % and the target's
+    /// clock less 0.2 %; or `Droop`, an upward `Order::VoltageFirst` or downward
+    /// `Order::ClockFirst` limit move under NAFLL load droop that answered 0 on every request
+    /// and sample, saw no 0 sample, ran its full time, and whose tail run of at least
+    /// `MIN_SAMPLES` samples settled within `[droop_floor, target + 0.2 %]` with peak-to-peak
+    /// jitter at most `0.5 %`), right after `RUNG_WATCH`, `MOVE_MISSED` and `POINT_RAILS`
+    /// (target rails for `Low` and upward `Droop`; origin rails then target rails after the
+    /// lower voltage is sent for downward `Droop`), 7 values: the rung, the origin rung's GPC
+    /// clock, the rung's GPC clock (kHz), the lowest and highest sample (kHz) of the full span
+    /// (`Low`) or steady tail (`Droop`), the sample count, and the rule kind (1 same rails
+    /// `Low`, 2 upward NAFLL load droop `Droop`, 3 downward `ClockFirst` NAFLL load droop
+    /// `Droop`). `LIMIT_DONE` follows with outcome 5: the card holds the rung, no way back, no
+    /// lowered ceiling, the failed-moves-up count unchanged.
     pub const RUNG_HELD_LOW: u32 = 0x4c47_0458;
     /// `gp100_app_clock::COOLDOWN_MS` (600 s) after a failure, before the next limit move is
     /// worked out, 3 values: the kind (1 the ceiling `LIMIT_CEILING` lowered is lifted; 2 the
@@ -1350,7 +1357,9 @@ pub(crate) struct Rtos {
     /// `gp100_pmu_i2c`: P100 board power session over the LS PMU I2C RPC (null when off or
     /// not a P100 with the VBIOS layout); owned allocation, freed in `RtosStorage::drop`.
     i2c: *mut crate::gp100_pmu_i2c::Session,
-    /// Consecutive failed attempts to apply an emergency thermal or power-cap clock reduction.
+    /// Consecutive retriable failures (unsent/skipped or non-release attempts; sent failed
+    /// emergency reductions release immediately) to apply an emergency thermal or power-cap
+    /// clock reduction.
     emergency: gp100_app_clock::EmergencyBudget,
     /// True once an unrecoverable emergency reduction failure ended the hold; prevents new
     /// compute allocations on this GPU until reload/reboot.
@@ -3764,7 +3773,7 @@ impl Rtos {
         let up = from.is_some_and(|from| to > from);
         self.pending.low = held_low::Low::begin(limit_move, up, at, &target);
         self.stage_begin(up && matches!(check, MoveCheck::Plan), to);
-        self.droop_begin(limit_move && up, rungs, to);
+        self.droop_begin(limit_move, rungs, from, to);
         Ok(match self.move_sample(aperture, transport, buffer, summary)? {
             Step::Wait => Begun::Watch,
             step => {
@@ -3810,15 +3819,24 @@ impl Rtos {
     }
 
     /// The NAFLL load-droop candidate of the move that begins (`gp100_held_low::Droop`): a
-    /// limit move up (`limit_up`) to rung `to`, `Droop::NONE` for every other move.
+    /// non-fallback limit move (`limit_move`, up or down) from `from` to rung `to`,
+    /// `Droop::NONE` for every other move (including `Leg::Back` and `MoveCheck::Plan`).
     #[inline(never)]
-    fn droop_begin(&mut self, limit_up: bool, rungs: &'static [Rung], to: usize) {
-        self.pending.droop = held_low::Droop::begin(limit_up, rungs, to);
+    fn droop_begin(
+        &mut self,
+        limit_move: bool,
+        rungs: &'static [Rung],
+        from: Option<usize>,
+        to: usize,
+    ) {
+        self.pending.droop = held_low::Droop::begin(limit_move, rungs, from, to);
     }
 
-    /// The end of a move after its watch: `RUNG_ARRIVAL`; not arrived, nothing more is sent
-    /// (with the clocks first its voltage request stays unsent); arrived, the rest of its
-    /// requests (the voltage when the clocks went first) and the rails read back.
+    /// The end of a move after its watch: `RUNG_ARRIVAL`; not arrived, `missed_move` checks
+    /// rails and held-low rules (downward `ClockFirst` `Droop` completes voltage and rails in
+    /// `finish_down_droop`; otherwise a `ClockFirst` voltage request stays unsent); arrived,
+    /// `finish_point_after_clock` sends the rest of its requests (the voltage when the clocks
+    /// went first) and reads the rails back.
     #[inline(never)]
     fn move_end(
         &mut self,
@@ -3846,17 +3864,34 @@ impl Rtos {
         if !arrived {
             return self.missed_move(aperture, transport, buffer, summary);
         }
-        let parts = clock_part(order) + 1..3;
-        let sent = self
-            .point_requests(aperture, transport, buffer, &target, order, parts, summary)?
-            .is_none();
-        let want = [target.rails[0].target_uv, target.rails[1].target_uv];
-        let rails = sent && self.point_rails(aperture, transport, buffer, want, summary)?;
+        let rails =
+            self.finish_point_after_clock(aperture, transport, buffer, &target, order, summary)?;
         Ok(if rails {
             Moved::Arrived(target)
         } else {
             Moved::Sent(target, Outcome::Rails)
         })
+    }
+
+    /// Sends the remaining point requests after the clock request (`clock_part(order) + 1..3`)
+    /// and verifies all four rail readings against `target`'s targets.
+    #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
+    fn finish_point_after_clock(
+        &mut self,
+        aperture: &mut Aperture<'_>,
+        transport: &mut pmu_fbq::Transport,
+        buffer: &mut [u8; gp100_replay::MAX_REQUEST],
+        target: &point::Point,
+        order: point::Order,
+        summary: &mut Summary,
+    ) -> Result<bool, i32> {
+        let parts = clock_part(order) + 1..3;
+        let sent = self
+            .point_requests(aperture, transport, buffer, target, order, parts, summary)?
+            .is_none();
+        let want = [target.rails[0].target_uv, target.rails[1].target_uv];
+        Ok(sent && self.point_rails(aperture, transport, buffer, want, summary)?)
     }
 
     /// A move whose clock did not arrive (`move_end`): `MOVE_MISSED` with the GPU temperature,
@@ -3866,10 +3901,12 @@ impl Rtos {
     /// transport failed. A limit move up between two rungs with the same rails whose samples
     /// pass `gp100_held_low::held_low`, or a limit move up under steady NAFLL load droop whose
     /// samples pass `gp100_held_low::droop_held_low`, and whose four rail readings equal the
-    /// targets (`Order::VoltageFirst`), ends held low (`RUNG_HELD_LOW`); so does the plan's
-    /// move up to stage 1 whose samples pass `gp100_held_low::stage_held_low` with the four
-    /// rail readings at the stage's targets (`STAGE_HELD_LOW`); everything else stays not
-    /// arrived, as before.
+    /// targets (`Order::VoltageFirst`), ends held low (`RUNG_HELD_LOW`, `kind` 1 or 2); a
+    /// downward `Order::ClockFirst` limit move under steady NAFLL load droop whose four rail
+    /// readings match the origin rung sends its lower voltage and verifies target rails in
+    /// `finish_down_droop` (`kind` 3); so does the plan's move up to stage 1 whose samples pass
+    /// `gp100_held_low::stage_held_low` with the four rail readings at the stage's targets
+    /// (`STAGE_HELD_LOW`). Everything else stays not arrived, as before.
     #[inline(never)]
     fn missed_move(
         &mut self,
@@ -3911,10 +3948,39 @@ impl Rtos {
             self.note_rung_held_low(2, droop.run.min, droop.run.max, droop.run.samples);
             return Ok(Moved::HeldLow(target));
         }
+        if !voltage_sent && self.pending.droop.holds(target.clocks[0], span, rails) {
+            return self.finish_down_droop(aperture, transport, buffer, target, summary);
+        }
         Ok(Moved::Sent(target, Outcome::NotArrived))
     }
 
-    /// `RUNG_HELD_LOW` (see there) for the move in `pending`: `kind` 1 for `Low`, 2 for `Droop`.
+    /// Finishes a downward `Order::ClockFirst` limit move accepted under NAFLL load droop
+    /// (`gp100_held_low::Droop`, stock divergence SD-93): sends the remaining voltage step and
+    /// verifies all four rail readings against `target.rails`, failing closed to
+    /// `Moved::Sent(target, Outcome::Rails)` if either fails. Out of line so `missed_move`
+    /// keeps its stack frame inside the kernel 1024-byte gate.
+    #[inline(never)]
+    fn finish_down_droop(
+        &mut self,
+        aperture: &mut Aperture<'_>,
+        transport: &mut pmu_fbq::Transport,
+        buffer: &mut [u8; gp100_replay::MAX_REQUEST],
+        target: point::Point,
+        summary: &mut Summary,
+    ) -> Result<Moved, i32> {
+        let order = self.pending.order;
+        let rails =
+            self.finish_point_after_clock(aperture, transport, buffer, &target, order, summary)?;
+        if !rails {
+            return Ok(Moved::Sent(target, Outcome::Rails));
+        }
+        let droop = &self.pending.droop;
+        self.note_rung_held_low(3, droop.run.min, droop.run.max, droop.run.samples);
+        Ok(Moved::HeldLow(target))
+    }
+
+    /// `RUNG_HELD_LOW` (see there) for the move in `pending`: `kind` 1 for `Low`, 2 for upward
+    /// `Droop`, 3 for downward `ClockFirst` `Droop`.
     #[inline(never)]
     fn note_rung_held_low(&self, kind: u32, min: u32, max: u32, samples: u32) {
         let values = [
@@ -4621,13 +4687,15 @@ impl Rtos {
     ///   arrived, that rung is held and the failed rung blocked until the limit changes;
     ///   otherwise the failure path, `release`, from where the card is
     ///   (`rung_after_failed_back`);
-    /// - a move down whose clock did not arrive (clocks first: its voltage was not sent yet):
-    ///   one checked move back to the rung held before (voltage first, the voltage still
-    ///   there), held when it arrives, the failed rung blocked until the limit changes, nothing
-    ///   lowered (`failed_down`; a failed idle drop also ends idle clocks for this hold);
-    ///   a failed way back takes the failure path, `release`;
-    /// - a move down whose rails did not read back (its voltage request was sent): the
-    ///   failure path, `release` (walk down to rung 0 in one move, clocks first; the hold ends);
+    /// - a non-emergency move down whose clock did not arrive (clocks first: its voltage was
+    ///   not sent yet): one checked move back to the rung held before (voltage first, the
+    ///   voltage still there), held when it arrives, the failed rung blocked until the limit
+    ///   changes, nothing lowered (`failed_down`; a failed idle drop also ends idle clocks for
+    ///   this hold); a failed way back takes the failure path, `release`;
+    /// - an emergency move down whose clock did not arrive (voltage unsent; descends from
+    ///   `from`) or any move down whose rails did not read back (its voltage request was sent;
+    ///   descends from `to`): the failure path, `release` (walk down to rung 0 in one move,
+    ///   clocks first; the hold ends, latching `safety_fault` on emergency moves);
     /// - an error (a register read failed, the guard latched): a latch is left to the caller
     ///   (`end_tripped`), anything else walks down (`release`).
     ///
@@ -4846,8 +4914,8 @@ impl Rtos {
                     }
                 }
             }
-            Then::Hold => {
-                if leg.leg == Leg::Limit && leg.emergency && self.rung as usize <= to {
+            Then::Hold | Then::HeldLow => {
+                if leg.leg == Leg::Limit && leg.emergency && to < from && self.rung as usize <= to {
                     self.emergency.clear();
                     if self.limit_blocked.is_some_and(|b| b.rung == to) {
                         self.limit_blocked = None;
@@ -4857,7 +4925,7 @@ impl Rtos {
             Then::Release if leg.emergency => {
                 emergency_escalate = true;
             }
-            Then::HeldLow | Then::Back | Then::Release | Then::Tripped => {}
+            Then::Back | Then::Release | Then::Tripped => {}
         }
         let code_note = match leg.leg {
             Leg::Limit => note::LIMIT_DONE,
@@ -5709,8 +5777,8 @@ struct Pending {
     /// The plan's move up to stage 1 as a held-low candidate (`gp100_held_low::Stage`;
     /// `Stage::NONE` for every other move).
     stage: held_low::Stage,
-    /// Limit move up under steady NAFLL load droop (`gp100_held_low::Droop`;
-    /// `Droop::NONE` for every other move).
+    /// Non-fallback limit move (up or down) under steady NAFLL load droop
+    /// (`gp100_held_low::Droop`; `Droop::NONE` for every other move).
     droop: held_low::Droop,
 }
 
@@ -5730,10 +5798,13 @@ enum Moved {
     Sent(point::Point, Outcome),
     /// Refused by the hard limits, or the sanity check did not answer 0: nothing set.
     NotSent,
-    /// A move up whose clock stayed steady just under the rung, every request answered 0,
-    /// both rails read back their targets: taken as arrived, held low (`gp100_held_low`).
-    /// Only a limit move (`MoveCheck::Limit`) and the plan's move to stage 1 (`plan_climb`) end
-    /// so; every other caller treats it as `Sent`.
+    /// A move whose clock stayed steady just under the rung, every request answered 0, both
+    /// rails verified at their targets (for a downward `Order::ClockFirst` `Droop` move,
+    /// `finish_down_droop` sends the lower voltage and verifies target rails after origin
+    /// rails match): taken as arrived, held low (`gp100_held_low`, stock divergence SD-93).
+    /// Only a non-fallback limit move (`MoveCheck::Limit { back: false, .. }`; `Leg::Back`
+    /// disables `Low`/`Droop`) and the plan's move to stage 1 (`plan_climb`) end so; every
+    /// other caller treats it as `Sent`.
     HeldLow(point::Point),
 }
 

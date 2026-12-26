@@ -403,7 +403,7 @@ fn card_07_strata_load_droop_moves_hold() {
     // Rung 0 (810_000) -> Rung 3 (2_657_000): 12 initial samples at 810_000, then 65 samples
     // oscillating 2_644_889..2_651_596 (-0.456 % to -0.203 %).
     let target_r3 = rungs[3].clocks[0];
-    let begun_r3 = Droop::begin(true, rungs, 3);
+    let begun_r3 = Droop::begin(true, rungs, Some(0), 3);
     assert_eq!(begun_r3.floor, 2_637_265);
     let (step, span, droop, _) = watched_droop(begun_r3, target_r3, 106, |index, _| {
         if index < 12 {
@@ -422,7 +422,7 @@ fn card_07_strata_load_droop_moves_hold() {
     // Rung 0 (810_000) -> Rung 1 (2_379_000): 12 initial samples at 810_000, then 65 samples
     // oscillating 2_370_936..2_371_985 (-0.339 % to -0.295 %).
     let target_r1 = rungs[1].clocks[0];
-    let begun_r1 = Droop::begin(true, rungs, 1);
+    let begun_r1 = Droop::begin(true, rungs, Some(0), 1);
     assert_eq!(begun_r1.floor, 2_359_968);
     let (step, span, droop, _) = watched_droop(begun_r1, target_r1, 106, |index, _| {
         if index < 12 {
@@ -452,10 +452,58 @@ fn card_07_strata_load_droop_moves_hold() {
 }
 
 #[test]
+fn card_07_regime_2_downward_load_droop_holds() {
+    let rungs = &gp100_ladder::LADDER_07;
+    // Rung 3 (2_657_000, 812.50 mV) -> Rung 2 (2_632_000, 806.25 mV), Order::ClockFirst:
+    // synthetic replay using the recorded range 2_624_520..2_624_745 (-0.284 % to -0.276 % under
+    // 2_632_000; RUNG_WATCH logged 64 total off-target samples including the old clock and does
+    // not record zero samples).
+    let target_r2 = rungs[2].clocks[0];
+    assert_eq!(target_r2, 2_632_000);
+    let begun = Droop::begin(true, rungs, Some(3), 2);
+    assert_eq!(begun.floor, 2_610_944);
+    assert_eq!(begun.target, target_r2);
+    let (step, span, droop, _) = watched_droop(begun, target_r2, 112, |index, _| {
+        if index < 9 {
+            2_644_432
+        } else if index % 2 == 0 {
+            2_624_520
+        } else {
+            2_624_745
+        }
+    });
+    assert_eq!(step, Step::NotArrived);
+    assert_eq!(droop.run.samples, 64);
+    assert_eq!((droop.run.min, droop.run.max), (2_624_520, 2_624_745));
+    assert!(droop.holds(target_r2, &span, true));
+    assert!(!droop.holds(target_r2, &span, false));
+
+    // Transitional counter average inside [floor, target + 0.2 %]: 4 samples at 2_644_432,
+    // 9 samples at 2_637_000 (in-band average of old and new clocks), then 60 steady samples
+    // alternating 2_622_000/2_622_200. Adding 2_622_200 at sample 13 exceeds
+    // droop_steady(2_632_000) = 13_160 (14_800 > 13_160), so Droop::feed restarts the tail run.
+    let (step, span, droop, _) = watched_droop(begun, target_r2, 112, |index, _| {
+        if index < 4 {
+            2_644_432
+        } else if index < 13 {
+            2_637_000
+        } else if index % 2 == 0 {
+            2_622_000
+        } else {
+            2_622_200
+        }
+    });
+    assert_eq!(step, Step::NotArrived);
+    assert_eq!(droop.run.samples, 60);
+    assert_eq!((droop.run.min, droop.run.max), (2_622_000, 2_622_200));
+    assert!(droop.holds(target_r2, &span, true));
+}
+
+#[test]
 fn anything_else_under_droop_stays_a_failure() {
     let rungs_07 = &gp100_ladder::LADDER_07;
     let target_r3 = rungs_07[3].clocks[0];
-    let begun_r3 = Droop::begin(true, rungs_07, 3);
+    let begun_r3 = Droop::begin(true, rungs_07, Some(0), 3);
     let floor_r3 = begun_r3.floor;
     assert_eq!(floor_r3, 2_637_265);
 
@@ -472,7 +520,7 @@ fn anything_else_under_droop_stays_a_failure() {
     // (strictly handled by Low).
     let plan = plan_0a();
     let target_2e = plan.rungs[0x2e].clocks[0];
-    let mut droop_0a = Droop::begin(true, plan.rungs, 0x2e);
+    let mut droop_0a = Droop::begin(true, plan.rungs, Some(0x2d), 0x2e);
     assert_eq!(droop_0a.floor, 2_510_752);
     for index in 0..75u32 {
         droop_0a.feed(if index % 3 == 0 { 2_505_907 } else { 2_505_953 });
@@ -509,6 +557,7 @@ fn anything_else_under_droop_stays_a_failure() {
             2_652_000
         }
     });
+    assert_eq!(droop.run.samples, 1);
     assert!(!droop.holds(target_r3, &span, true));
     let (_, span, droop, _) = watched_droop(begun_r3, target_r3, 106, |index, _| {
         if index % 2 == 0 {
@@ -557,12 +606,31 @@ fn anything_else_under_droop_stays_a_failure() {
     assert_eq!((span_zero.zeros, droop_zero.run.samples), (1, 76));
     assert!(!droop_ok.holds(target_r3, &span_zero, true));
 
-    // Non-limit or downward, rung 0, or out-of-range rung -> Droop::NONE.
-    assert_eq!(Droop::begin(false, rungs_07, 3), Droop::NONE);
-    assert_eq!(Droop::begin(true, rungs_07, 0), Droop::NONE);
-    assert_eq!(Droop::begin(true, rungs_07, 99), Droop::NONE);
+    // Downward 3 -> 2 stuck at from's drooped clock (2_637_265 or 2_644_432) or rung 1
+    // (2_379_000): rejected.
+    let target_r2 = rungs_07[2].clocks[0];
+    let begun_down = Droop::begin(true, rungs_07, Some(3), 2);
+    for stuck in [2_637_265u32, 2_644_432, 2_379_000] {
+        let (step, span, droop, _) = watched_droop(begun_down, target_r2, 106, |_, _| stuck);
+        assert_eq!(step, Step::NotArrived);
+        assert_eq!(droop.run.samples, 0);
+        assert!(!droop.holds(target_r2, &span, true));
+    }
+
+    // Non-limit, missing/same/out-of-range origin, rung 0, or out-of-range rung -> Droop::NONE.
+    assert_eq!(Droop::begin(false, rungs_07, Some(0), 3), Droop::NONE);
+    assert_eq!(Droop::begin(false, rungs_07, Some(3), 2), Droop::NONE);
+    assert_eq!(Droop::begin(true, rungs_07, Some(3), 0), Droop::NONE);
+    assert_eq!(Droop::begin(true, rungs_07, Some(0), 0), Droop::NONE);
+    assert_eq!(Droop::begin(true, rungs_07, None, 2), Droop::NONE);
+    assert_eq!(Droop::begin(true, rungs_07, Some(2), 2), Droop::NONE);
+    assert_eq!(
+        Droop::begin(true, rungs_07, Some(rungs_07.len()), 2),
+        Droop::NONE
+    );
+    assert_eq!(Droop::begin(true, rungs_07, Some(0), 99), Droop::NONE);
     assert_eq!(droop_floor(&rungs_07[..3], 3), 0);
-    assert_eq!(Droop::begin(true, &rungs_07[..3], 3), Droop::NONE);
+    assert_eq!(Droop::begin(true, &rungs_07[..3], Some(0), 3), Droop::NONE);
     let mut none = Droop::NONE;
     none.feed(2_648_000);
     assert_eq!(none, Droop::NONE);
@@ -596,9 +664,29 @@ fn droop_floor_never_accepts_previous_rung_across_all_ladders() {
                 assert!(floor < target.saturating_sub(tolerance(target)));
                 assert!(!droop_held_low(floor, target, &steady, &steady));
             } else {
-                let droop = Droop::begin(true, rungs, to);
+                let droop = Droop::begin(true, rungs, Some(0), to);
                 assert_eq!(droop, Droop::NONE);
                 assert!(!droop.holds(target, &steady, true));
+            }
+        }
+        // Every downward pair (from > to, to > 0) produces a non-overlapping Droop so from's
+        // drooped clock can never satisfy arrival at to.
+        for from in 2..rungs.len() {
+            let origin = rungs[from].clocks[0];
+            let origin_low = match droop_floor(rungs, from) {
+                0 => origin.saturating_sub(tolerance(origin)),
+                f => f,
+            };
+            let mut stuck_at_origin = Span::NEW;
+            for _ in 0..MIN_SAMPLES {
+                stuck_at_origin.feed(origin_low);
+            }
+            for to in 1..from {
+                let target = rungs[to].clocks[0];
+                let droop = Droop::begin(true, rungs, Some(from), to);
+                assert_ne!(droop, Droop::NONE);
+                assert!(target.saturating_add(tolerance(target)) < origin_low);
+                assert!(!droop.holds(target, &stuck_at_origin, true));
             }
         }
     }

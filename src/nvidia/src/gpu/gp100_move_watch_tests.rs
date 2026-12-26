@@ -704,3 +704,30 @@ fn fallback_leg_held_low_never_counts_as_arrived() {
         );
     }
 }
+
+#[test]
+fn failed_emergency_downward_move_releases_without_climbing_back() {
+    for to in [2usize, 0] {
+        let emergency_down = LimitLeg {
+            emergency: true,
+            ..leg(3, to)
+        };
+        assert_eq!(
+            after_leg(emergency_down, LegEnd::Sent(Outcome::NotArrived)),
+            after(Some(3), 1, Then::Release)
+        );
+        assert_eq!(
+            after_leg(emergency_down, LegEnd::Sent(Outcome::Rails)),
+            after(Some(to), 2, Then::Release)
+        );
+        assert_eq!(
+            after_leg(emergency_down, LegEnd::HeldLow),
+            after(Some(to), HELD_LOW_CODE, Then::HeldLow)
+        );
+    }
+    let normal_down = leg(3, 2);
+    assert_eq!(
+        after_leg(normal_down, LegEnd::Sent(Outcome::NotArrived)),
+        after(Some(2), 1, Then::Back)
+    );
+}

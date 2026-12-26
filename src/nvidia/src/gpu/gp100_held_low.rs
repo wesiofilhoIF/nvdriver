@@ -1,5 +1,6 @@
-//! GP100 (Tesla P100): a limit move up that is taken as arrived although its GPC clock stays
-//! just under the rung asked for ("held low", report 52).
+//! GP100 (Tesla P100): a limit move (up, or downward `Order::ClockFirst` under `Droop`) that is
+//! taken as arrived although its GPC clock stays just under the rung asked for ("held low",
+//! report 52 / SD-93).
 //!
 //! What was seen: card 0a, hot (73 to 76 C) and loaded under a 150 W cap, holds 762.5 mV at
 //! both rung 0x2d (1252 MHz, GPC2 2505000 kHz) and rung 0x2e (1265 MHz, 2531000 kHz). Asked to
@@ -52,24 +53,38 @@
 //! else (lower, between the two rungs, not steady, the boot value) is not arrived, as
 //! before. Nothing is requested that the plan does not request on a cool card.
 //!
-//! Limit moves up under NAFLL load droop (`Droop`). What was seen (2026-12-26): on Tesla
-//! P100-PCIE-16GB (`0000:07:00.0`, `LADDER_07`), during sustained 99% LLM inference at 74 to
-//! 75 C, recovering upward from thermal throttling (`405 -> 1328 MHz` or `405 -> 1189 MHz`),
-//! Pascal's NAFLL frequency-vs-voltage/temperature droop settles steadily at 2644889..2651596
-//! kHz (-0.456 % to -0.203 %) for rung 3 (2657000 kHz) and 2370936..2371985 kHz (-0.339 % to
-//! -0.295 %) for rung 1 (2379000 kHz) with all four rail readings exact at the target rung,
-//! guard clean, and zero refused samples. Because `gp100_ladder::within` is strictly +/-0.2 %,
-//! both moves missed arrival and lowered the ceiling.
+//! Limit moves under NAFLL load droop (`Droop`, stock divergence SD-93). What was seen
+//! (2026-12-26): on Tesla P100-PCIE-16GB (`0000:07:00.0`, `LADDER_07`), during sustained 99%
+//! LLM inference at 74 to 75 C, recovering upward from thermal throttling (`405 -> 1328 MHz` or
+//! `405 -> 1189 MHz`), Pascal's NAFLL frequency-vs-voltage/temperature droop settles steadily at
+//! 2644889..2651596 kHz (-0.456 % to -0.203 %) for rung 3 (2657000 kHz) and 2370936..2371985
+//! kHz (-0.339 % to -0.295 %) for rung 1 (2379000 kHz) with all four rail readings exact at the
+//! target rung, guard clean, and zero refused samples. Later the same day (Regime 2 `-pl 155`
+//! at 80 C), a downward `Order::ClockFirst` power-cap step `rung 3 (2657000 kHz, 812.50 mV) ->
+//! rung 2 (2632000 kHz, 806.25 mV)` settled steadily at 2624520..2624745 kHz (-0.284 % to
+//! -0.276 % under 2632000 kHz, 64 total off-target samples including the old clock, 0 refused,
+//! 4/4 rails exact at the origin voltage; `RUNG_WATCH` does not record zero-sample count).
+//! Because `gp100_ladder::within` is strictly +/-0.2 %, those moves missed arrival; the
+//! downward miss never sent rung 2's lower voltage and fell into `LIMIT_BACK`, climbing back
+//! up to 1328 MHz at 80 C.
 //!
-//! The rule (`droop_held_low`), for a limit move up only (`Droop::begin`): when the move has
-//! a valid `droop_floor` (at least `target` less `DROOP_MAX_PER_MILLE` = 0.8 %, strictly
-//! above `rungs[to - 1]` plus 0.2 %, and strictly below `target` less 0.2 %), every request
-//! and every sample answered 0, no sample read 0 anywhere in the watch (`Span::zeros == 0`),
-//! the watch ran its full time, and its tail run of contiguous samples inside
-//! `[floor, target + 0.2 %]` has at least `MIN_SAMPLES` samples with peak-to-peak jitter at
-//! most `droop_steady(target)` (0.5 %), the move counts as arrived and held low
-//! (`RUNG_HELD_LOW`) when all four rail readings equal the target rung's targets
-//! (`Order::VoltageFirst`).
+//! The rule (`droop_held_low`), for non-fallback limit moves (`MoveCheck::Limit { back: false,
+//! .. }`, both upward `Order::VoltageFirst` and downward `Order::ClockFirst`; `Leg::Back` and
+//! `MoveCheck::Plan` never arm `Droop`): when the move has a valid `droop_floor` (at least
+//! `target` less `DROOP_MAX_PER_MILLE` = 0.8 %, strictly above `rungs[to - 1]` plus 0.2 %, and
+//! strictly below `target` less 0.2 %), and for a downward move `target + 0.2 %` is strictly
+//! below the origin rung's lower bound (`droop_floor(rungs, from)`, or `origin - 0.2 %` when
+//! `droop_floor` is 0 — on `LADDER_07` rung 3, `origin_low` is `2637265 kHz`, `-0.743 %`, vs
+//! worst live droop observed `-0.503 %`, and even beyond that boundary rung 2's `806.25 mV`
+//! exceeds stock's `800 mV` for rung 3), every request and every sample answered 0, no sample
+//! read 0 anywhere in the watch
+//! (`Span::zeros == 0`), the watch ran its full time, and its tail run of contiguous samples
+//! inside `[floor, target + 0.2 %]` has at least `MIN_SAMPLES` samples with peak-to-peak
+//! jitter at most `droop_steady(target)` (0.5 %), the move counts as arrived and held low
+//! (`RUNG_HELD_LOW`): upward (`kind = 2`) when all four rail readings equal the target rung's
+//! targets (`Order::VoltageFirst`), downward (`kind = 3`) when all four rail readings first
+//! equal the origin rung's targets (`Order::ClockFirst`) and the caller then sends the lower
+//! voltage and verifies all four rail readings equal the target rung's targets.
 
 use super::gp100_ladder::{Plan, Rung};
 use super::gp100_rtos_point::{Point, RAILS};
@@ -96,10 +111,10 @@ pub const fn droop_steady(clock: u32) -> u32 {
     clock / 200
 }
 
-/// Lower clock bound (kHz, doubled) for a limit move up to rung `to` under NAFLL load
-/// droop: at least `rungs[to]` less 0.8 % and strictly above the next lower rung's 0.2 %
-/// band (`rungs[to - 1] + tolerance + 1`), and strictly below `rungs[to]` less 0.2 %.
-/// Returns 0 if ineligible.
+/// Lower clock bound (kHz, doubled) for a limit move (up or downward `Order::ClockFirst`) to
+/// rung `to` under NAFLL load droop: at least `rungs[to]` less 0.8 % and strictly above the next
+/// lower rung's 0.2 % band (`rungs[to - 1] + tolerance + 1`), and strictly below `rungs[to]`
+/// less 0.2 %. Returns 0 if ineligible.
 pub fn droop_floor(rungs: &[Rung], to: usize) -> u32 {
     if to == 0 {
         return 0;
@@ -180,8 +195,9 @@ impl Low {
         span: Span::NEW,
     };
 
-    /// A move from `origin` to `target`: `limit` true for a move of the application clock
-    /// limit (`MoveCheck::Limit`), `up` true when the rung rises.
+    /// A move from `origin` to `target`: `limit` true for a non-fallback move of the
+    /// application clock limit (`MoveCheck::Limit { back: false, .. }`; `Leg::Back` disables
+    /// `Low`), `up` true when the rung rises.
     pub fn begin(limit: bool, up: bool, origin: &Point, target: &Point) -> Self {
         Self {
             eligible: limit && up && same_rails(origin, target),
@@ -318,18 +334,20 @@ pub fn stage_held_low(twin: u32, stage: u32, span: &Span, run: &Span) -> bool {
         && held_low(twin, stage, run)
 }
 
-/// A limit move up under NAFLL load droop (`Rtos::pending`; see the module documentation):
-/// the floor clock it may settle down to, its target clock, and the tail run of steady
-/// samples inside `[floor, target + tolerance(target)]`. At most 64 bytes, so the kernel
-/// moves it without a `memcpy`.
+/// A limit move (up or down) under NAFLL load droop (`Rtos::pending`; see the module
+/// documentation, stock divergence SD-93): the floor clock it may settle down to, its target
+/// clock, and the tail run of steady samples inside `[floor, target + tolerance(target)]`. At
+/// most 64 bytes, so the kernel moves it without a `memcpy`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Droop {
     /// Lower clock bound (kHz, doubled; 0: the move is not a candidate).
     pub floor: u32,
     /// Target rung's GPC clock (kHz, doubled).
     pub target: u32,
-    /// Tail run of contiguous samples inside `[floor, target + tolerance(target)]`; reset to
-    /// `Span::NEW` on any sample outside that interval or `0`.
+    /// Tail run of contiguous samples inside `[floor, target + tolerance(target)]` with
+    /// peak-to-peak spread at most `droop_steady(target)`; reset to `Span::NEW` on any sample
+    /// outside that interval or `0`, and restarted from the new sample when adding it would
+    /// exceed `droop_steady(target)`.
     pub run: Span,
 }
 
@@ -340,19 +358,42 @@ impl Droop {
         run: Span::NEW,
     };
 
-    /// A limit move up to rung `to`: eligible only when `limit_up` is true and `droop_floor`
-    /// returns a non-zero floor.
-    pub fn begin(limit_up: bool, rungs: &[Rung], to: usize) -> Self {
-        if !limit_up {
+    /// A non-fallback limit move (`limit_move`) from `from` to rung `to`: eligible only when
+    /// `limit_move` is true, `from` is `Some(from_idx)` with `from_idx != to`, `droop_floor`
+    /// returns a non-zero floor, and on downward moves (`to < from_idx`) the target's upper
+    /// tolerance bound lies strictly below the origin rung's lower bound (`droop_floor(from)` =
+    /// `2637265 kHz`, `-0.743 %` on `LADDER_07` rung 3, vs worst live droop observed `-0.503 %`;
+    /// even beyond that boundary rung 2's `806.25 mV` exceeds stock's `800 mV` for rung 3).
+    pub fn begin(limit_move: bool, rungs: &[Rung], from: Option<usize>, to: usize) -> Self {
+        if !limit_move {
+            return Self::NONE;
+        }
+        let Some(from_idx) = from else {
+            return Self::NONE;
+        };
+        if from_idx == to {
             return Self::NONE;
         }
         let floor = droop_floor(rungs, to);
         if floor == 0 {
             return Self::NONE;
         }
+        let target = rungs[to].clocks[0];
+        if to < from_idx {
+            let Some(origin) = rungs.get(from_idx) else {
+                return Self::NONE;
+            };
+            let origin_low = match droop_floor(rungs, from_idx) {
+                0 => origin.clocks[0].saturating_sub(tolerance(origin.clocks[0])),
+                f => f,
+            };
+            if target.saturating_add(tolerance(target)) >= origin_low {
+                return Self::NONE;
+            }
+        }
         Self {
             floor,
-            target: rungs[to].clocks[0],
+            target,
             run: Span::NEW,
         }
     }
@@ -364,6 +405,10 @@ impl Droop {
         }
         let high = self.target.saturating_add(tolerance(self.target));
         if khz >= self.floor && khz <= high {
+            let spread = self.run.max.max(khz) - self.run.min.min(khz); // 0 for Span::NEW
+            if spread > droop_steady(self.target) {
+                self.run = Span::NEW;
+            }
             self.run.feed(khz);
         } else {
             self.run = Span::NEW;
@@ -371,9 +416,10 @@ impl Droop {
     }
 
     /// The watch ended not arrived after its full time: `droop_held_low` for this move.
-    /// `rails`: the voltage request went out before the clocks, and the firmware's two rail
-    /// readings and the host's VID and PWM readings all equal the target rung's targets
-    /// (`Rtos::point_rails`).
+    /// `rails`: on upward `Order::VoltageFirst` moves, the voltage request went out before the
+    /// clocks and all four rail readings (`Rtos::point_rails`) equal the target rung's
+    /// targets; on downward `Order::ClockFirst` moves, all four rail readings equal the origin
+    /// rung's targets (before the caller sends the lower voltage and verifies target rails).
     pub fn holds(&self, target_clock: u32, span: &Span, rails: bool) -> bool {
         rails
             && self.target == target_clock

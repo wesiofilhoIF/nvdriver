@@ -265,8 +265,8 @@ impl LimitLeg {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LegEnd {
     Arrived,
-    /// A limit move up whose clock stayed just under the rung, taken as arrived
-    /// (`gp100_held_low`).
+    /// A non-fallback limit move (up or down) whose clock stayed just under the rung, taken as
+    /// arrived (`gp100_held_low`).
     HeldLow,
     Sent(Outcome),
     NotSent,
@@ -283,8 +283,8 @@ pub enum Then {
     Hold,
     /// The move up arrived: `UpFailures::arrived_up`, the rung held.
     ArrivedUp,
-    /// The move up was taken as arrived, held low (`gp100_held_low`): the rung held, no way
-    /// back, no lowered ceiling, and the failed-moves-up count kept as it was.
+    /// A limit move (up or down) was taken as arrived, held low (`gp100_held_low`): the rung
+    /// held, no way back, no lowered ceiling, and the failed-moves-up count kept as it was.
     HeldLow,
     /// Nothing was set: the rung asked for is blocked until the limit changes.
     Block,
@@ -310,8 +310,10 @@ pub struct AfterLeg {
 
 /// `AfterLeg` of `leg` that ended in `end`, as `Rtos::follow_limit` decided in one tick:
 /// - limit move: arrived 0 (held); held low 5 (held, `gp100_held_low`); sent and not
-///   arrived 1, rails 2: the way back when
-///   `after_limit_move` says so, the failure path otherwise, the card taken as at `to`
+///   arrived 1, rails 2: on an emergency downward move (`leg.emergency && to < from`), the
+///   failure path directly without `Then::Back` (`rung: Some(from)` on `Outcome::NotArrived`
+///   since voltage was unsent, `rung: Some(to)` on `Outcome::Rails`); otherwise the way back
+///   when `after_limit_move` says so, the failure path otherwise, the card taken as at `to`
 ///   either way; refused unsent 3 (blocked); an error 4 (the rung unchanged; the failure
 ///   path unless the guard latched);
 /// - way back: arrived 0 (`from` held, the failed rung blocked); otherwise its outcome, the
@@ -340,6 +342,22 @@ pub const fn after_leg(leg: LimitLeg, end: LegEnd) -> AfterLeg {
                 } else {
                     1
                 };
+                // Never climb back up (`Then::Back`) after a failed emergency downward move.
+                // On `Outcome::NotArrived`, `ClockFirst` never sent `to`'s voltage so regulators
+                // are still at `from`, allowing `release()` -> `descend(from -> 0)` to cleanly
+                // walk down even when `to == 0`; on `Outcome::Rails`, voltage went out so
+                // `rung: Some(to)` matches fail-closed release.
+                if leg.emergency && to < from {
+                    return AfterLeg {
+                        rung: Some(if matches!(outcome, Outcome::NotArrived) {
+                            from
+                        } else {
+                            to
+                        }),
+                        code,
+                        then: Then::Release,
+                    };
+                }
                 let then = match after_limit_move(from, to, outcome) {
                     AfterLimitMove::Back => Then::Back,
                     _ => Then::Release,
@@ -360,10 +378,9 @@ pub const fn after_leg(leg: LimitLeg, end: LegEnd) -> AfterLeg {
         Leg::Back => {
             let outcome = match end {
                 LegEnd::Arrived => Outcome::Arrived,
-                // The way back of a failed move down goes up, so it can end held low.
-                // Never count HeldLow as arrived on a fallback leg: preserve immediate
-                // escalation on failed emergency reductions and avoid reporting code 0
-                // while rung_verified is false.
+                // `move_begin` disables `Low`/`Droop` on `Leg::Back`; map `LegEnd::HeldLow` to
+                // `Outcome::NotArrived` here as defense in depth so a fallback leg never
+                // counts as arrived or reports code 0 while `rung_verified` is false.
                 LegEnd::HeldLow => Outcome::NotArrived,
                 LegEnd::Sent(outcome) => outcome,
                 LegEnd::NotSent => Outcome::NotSent,
@@ -386,7 +403,8 @@ pub const fn after_leg(leg: LimitLeg, end: LegEnd) -> AfterLeg {
     }
 }
 
-/// `LIMIT_DONE`'s outcome for a move up taken as arrived, held low (`gp100_held_low`).
+/// `LIMIT_DONE`'s outcome for a limit move (up or down) taken as arrived, held low
+/// (`gp100_held_low`).
 pub const HELD_LOW_CODE: u32 = 5;
 
 /// A leg that ended in an error: code 4, the rung unchanged.
