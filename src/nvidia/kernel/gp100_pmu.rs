@@ -614,13 +614,18 @@ pub(crate) mod note {
     /// longest gap in ms. Nothing else changes.
     pub const RUNG_WATCH: u32 = 0x4c47_03de;
     /// A limit move up taken as arrived although its clock stayed just under the rung
-    /// (`gp100_held_low`: the two rungs have the same rails, every request and sample
-    /// answered 0, the watch ran its full time, every sample steady between the origin's clock
-    /// less 0.2 % and the target's clock less 0.2 %), right after `RUNG_WATCH`, `MOVE_MISSED`
-    /// and the `POINT_RAILS` that read both rails at their targets, 6 values: the rung, the origin
-    /// rung's GPC clock, the rung's GPC clock (kHz), the lowest and highest sample (kHz), the
-    /// samples. `LIMIT_DONE` follows with outcome 5: the card holds the rung, no way back, no
-    /// lowered ceiling, the failed-moves-up count unchanged.
+    /// (`gp100_held_low`: either `Low`, where the two rungs have the same rails, every request
+    /// and sample answered 0, the watch ran its full time, and every sample was steady between
+    /// the origin's clock less 0.2 % and the target's clock less 0.2 %; or `Droop`, where a
+    /// limit move up under NAFLL load droop answered 0 on every request and sample, saw no 0
+    /// sample, ran its full time, and its tail run of at least `MIN_SAMPLES` samples settled
+    /// within `[droop_floor, target + 0.2 %]` with peak-to-peak jitter at most `0.5 %`), right
+    /// after `RUNG_WATCH`, `MOVE_MISSED` and the `POINT_RAILS` that read both rails at their
+    /// targets, 7 values: the rung, the origin rung's GPC clock, the rung's GPC clock (kHz),
+    /// the lowest and highest sample (kHz) of the full span (`Low`) or steady tail (`Droop`),
+    /// the sample count, and the rule kind (1 same rails `Low`, 2 NAFLL load droop `Droop`).
+    /// `LIMIT_DONE` follows with outcome 5: the card holds the rung, no way back, no lowered
+    /// ceiling, the failed-moves-up count unchanged.
     pub const RUNG_HELD_LOW: u32 = 0x4c47_0458;
     /// `gp100_app_clock::COOLDOWN_MS` (600 s) after a failure, before the next limit move is
     /// worked out, 3 values: the kind (1 the ceiling `LIMIT_CEILING` lowered is lifted; 2 the
@@ -1524,6 +1529,7 @@ impl RtosStorage {
             (&raw mut (*rtos).pending.watch).write(move_watch::Watch::new(0, 0));
             (&raw mut (*rtos).pending.low).write(held_low::Low::NONE);
             (&raw mut (*rtos).pending.stage).write(held_low::Stage::NONE);
+            (&raw mut (*rtos).pending.droop).write(held_low::Droop::NONE);
             (&raw mut (*rtos).watch_buffer).write(core::ptr::null_mut());
             (&raw mut (*rtos).watch_leg).write(LimitLeg {
                 leg: Leg::Limit,
@@ -3714,7 +3720,7 @@ impl Rtos {
         let refused = |reason| ladder::Refused { reason, index: 0 };
         let checked = match (check, self.plan) {
             (MoveCheck::Plan, Some(plan)) => plan.check_jump(from, to, at, cap_uv),
-            (MoveCheck::Limit { ceiling }, Some(plan)) => match from {
+            (MoveCheck::Limit { ceiling, .. }, Some(plan)) => match from {
                 Some(from) => plan.check_limit_jump(from, to, ceiling, at, cap_uv),
                 None => Err(refused(ladder::Reason::NotAdjacent)),
             },
@@ -3754,10 +3760,11 @@ impl Rtos {
         self.pending.order = order;
         self.pending.rung = to;
         self.pending.watch = move_watch::Watch::new(target.clocks[0], now_ms());
-        let limit = matches!(check, MoveCheck::Limit { .. });
+        let limit_move = matches!(check, MoveCheck::Limit { back: false, .. });
         let up = from.is_some_and(|from| to > from);
-        self.pending.low = held_low::Low::begin(limit, up, at, &target);
+        self.pending.low = held_low::Low::begin(limit_move, up, at, &target);
         self.stage_begin(up && matches!(check, MoveCheck::Plan), to);
+        self.droop_begin(limit_move && up, rungs, to);
         Ok(match self.move_sample(aperture, transport, buffer, summary)? {
             Step::Wait => Begun::Watch,
             step => {
@@ -3787,6 +3794,7 @@ impl Rtos {
         let khz = point::sample_khz(&buffer[..bytes], domain);
         self.pending.low.span.feed(khz);
         self.pending.stage.feed(khz);
+        self.pending.droop.feed(khz);
         Ok(self.pending.watch.feed(now_ms(), khz))
     }
 
@@ -3799,6 +3807,13 @@ impl Rtos {
             Some(plan) if plan_up => held_low::Stage::begin(plan, to),
             _ => held_low::Stage::NONE,
         };
+    }
+
+    /// The NAFLL load-droop candidate of the move that begins (`gp100_held_low::Droop`): a
+    /// limit move up (`limit_up`) to rung `to`, `Droop::NONE` for every other move.
+    #[inline(never)]
+    fn droop_begin(&mut self, limit_up: bool, rungs: &'static [Rung], to: usize) {
+        self.pending.droop = held_low::Droop::begin(limit_up, rungs, to);
     }
 
     /// The end of a move after its watch: `RUNG_ARRIVAL`; not arrived, nothing more is sent
@@ -3849,10 +3864,12 @@ impl Rtos {
     /// targets when the voltage went first, the origin rung's when the clocks went first and
     /// the voltage request stayed unsent), unless a sample request was refused or the
     /// transport failed. A limit move up between two rungs with the same rails whose samples
-    /// pass `gp100_held_low::held_low` and whose four rail readings are the targets ends held
-    /// low (`RUNG_HELD_LOW`); so does the plan's move up to stage 1 whose samples pass
-    /// `gp100_held_low::stage_held_low` with the four rail readings at the stage's targets
-    /// (`STAGE_HELD_LOW`); everything else stays not arrived, as before.
+    /// pass `gp100_held_low::held_low`, or a limit move up under steady NAFLL load droop whose
+    /// samples pass `gp100_held_low::droop_held_low`, and whose four rail readings equal the
+    /// targets (`Order::VoltageFirst`), ends held low (`RUNG_HELD_LOW`); so does the plan's
+    /// move up to stage 1 whose samples pass `gp100_held_low::stage_held_low` with the four
+    /// rail readings at the stage's targets (`STAGE_HELD_LOW`); everything else stays not
+    /// arrived, as before.
     #[inline(never)]
     fn missed_move(
         &mut self,
@@ -3884,22 +3901,34 @@ impl Rtos {
             self.note_stage_low(temperature);
             return Ok(Moved::HeldLow(target));
         }
-        if !(at_targets && self.pending.low.holds(target.clocks[0])) {
-            return Ok(Moved::Sent(target, Outcome::NotArrived));
+        if at_targets && self.pending.low.holds(target.clocks[0]) {
+            let low = &self.pending.low;
+            self.note_rung_held_low(1, low.span.min, low.span.max, low.span.samples);
+            return Ok(Moved::HeldLow(target));
         }
-        let low = &self.pending.low;
+        if self.pending.droop.holds(target.clocks[0], span, at_targets) {
+            let droop = &self.pending.droop;
+            self.note_rung_held_low(2, droop.run.min, droop.run.max, droop.run.samples);
+            return Ok(Moved::HeldLow(target));
+        }
+        Ok(Moved::Sent(target, Outcome::NotArrived))
+    }
+
+    /// `RUNG_HELD_LOW` (see there) for the move in `pending`: `kind` 1 for `Low`, 2 for `Droop`.
+    #[inline(never)]
+    fn note_rung_held_low(&self, kind: u32, min: u32, max: u32, samples: u32) {
         let values = [
             self.pending.rung as u32,
-            low.origin_clock,
-            target.clocks[0],
-            low.span.min,
-            low.span.max,
-            low.span.samples,
+            self.pending.low.origin_clock,
+            self.pending.target.clocks[0],
+            min,
+            max,
+            samples,
+            kind,
         ];
         for value in values {
             note(self.pci, note::RUNG_HELD_LOW, value);
         }
-        Ok(Moved::HeldLow(target))
     }
 
     /// `STAGE_HELD_LOW` (see there) and its kernel warning (`nv_rs_gp100_limit_log` 11: the
@@ -3994,7 +4023,10 @@ impl Rtos {
         let check = if plan.is_stop(rung) {
             MoveCheck::Plan
         } else {
-            MoveCheck::Limit { ceiling: rung }
+            MoveCheck::Limit {
+                ceiling: rung,
+                back: false,
+            }
         };
         let mut summary = Summary::default();
         let moved = self.rung_move(
@@ -4735,6 +4767,7 @@ impl Rtos {
         let mut summary = Summary::default();
         let check = MoveCheck::Limit {
             ceiling: leg.ceiling,
+            back: matches!(leg.leg, Leg::Back),
         };
         let (from, to) = leg.rungs();
         let rungs = plan.rungs;
@@ -5659,8 +5692,8 @@ enum MoveCheck {
     /// Between the plan's own rungs (`Plan::check_jump`).
     Plan,
     /// The application clock limit: from the rung held to any rung up to `ceiling`
-    /// (`Plan::check_limit_jump`).
-    Limit { ceiling: usize },
+    /// (`Plan::check_limit_jump`). `back` marks a fallback leg (`Leg::Back`).
+    Limit { ceiling: usize, back: bool },
 }
 
 /// A move whose clock request went out and whose GPC clock is watched (`Rtos::move_begin`):
@@ -5676,6 +5709,9 @@ struct Pending {
     /// The plan's move up to stage 1 as a held-low candidate (`gp100_held_low::Stage`;
     /// `Stage::NONE` for every other move).
     stage: held_low::Stage,
+    /// Limit move up under steady NAFLL load droop (`gp100_held_low::Droop`;
+    /// `Droop::NONE` for every other move).
+    droop: held_low::Droop,
 }
 
 /// The first part of a move (`Rtos::move_begin`): over (refused, a request not answering 0,

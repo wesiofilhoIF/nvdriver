@@ -359,8 +359,12 @@ pub const fn after_leg(leg: LimitLeg, end: LegEnd) -> AfterLeg {
         },
         Leg::Back => {
             let outcome = match end {
-                // Not reached: the way back is a move down, never held low.
-                LegEnd::Arrived | LegEnd::HeldLow => Outcome::Arrived,
+                LegEnd::Arrived => Outcome::Arrived,
+                // The way back of a failed move down goes up, so it can end held low.
+                // Never count HeldLow as arrived on a fallback leg: preserve immediate
+                // escalation on failed emergency reductions and avoid reporting code 0
+                // while rung_verified is false.
+                LegEnd::HeldLow => Outcome::NotArrived,
                 LegEnd::Sent(outcome) => outcome,
                 LegEnd::NotSent => Outcome::NotSent,
                 LegEnd::Error { tripped } => return failed_leg(tripped),

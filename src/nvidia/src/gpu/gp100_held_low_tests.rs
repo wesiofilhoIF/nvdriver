@@ -366,5 +366,240 @@ fn anything_else_at_stage_1_stays_a_failure() {
 #[test]
 fn the_stage_candidate_stays_small_and_shares_the_held_low_code() {
     assert!(core::mem::size_of::<Stage>() <= 64);
+    assert!(core::mem::size_of::<Droop>() <= 64);
     assert_eq!(Left::HeldLow as u32, HELD_LOW_CODE);
+}
+
+fn watched_droop(
+    mut droop: Droop,
+    clock: u32,
+    pass_ms: u32,
+    khz: impl Fn(u32, u32) -> u32,
+) -> (Step, Span, Droop, Watch) {
+    let start = 50_000u64;
+    let mut watch = Watch::new(clock, start);
+    let mut span = Span::NEW;
+    let (mut index, mut ms) = (0u32, 4u32);
+    loop {
+        let sample = khz(index, ms);
+        span.feed(sample);
+        droop.feed(sample);
+        match watch.feed(start + u64::from(ms), sample) {
+            Step::Wait => {
+                index += 1;
+                ms += pass_ms;
+            }
+            step => return (step, span, droop, watch),
+        }
+    }
+}
+
+#[test]
+fn card_07_strata_load_droop_moves_hold() {
+    let rungs = &gp100_ladder::LADDER_07;
+    assert_eq!(droop_floor(rungs, 3), 2_637_265);
+    assert_eq!(droop_floor(rungs, 1), 2_359_968);
+
+    // Rung 0 (810_000) -> Rung 3 (2_657_000): 12 initial samples at 810_000, then 65 samples
+    // oscillating 2_644_889..2_651_596 (-0.456 % to -0.203 %).
+    let target_r3 = rungs[3].clocks[0];
+    let begun_r3 = Droop::begin(true, rungs, 3);
+    assert_eq!(begun_r3.floor, 2_637_265);
+    let (step, span, droop, _) = watched_droop(begun_r3, target_r3, 106, |index, _| {
+        if index < 12 {
+            810_000
+        } else if index % 2 == 0 {
+            2_644_889
+        } else {
+            2_651_596
+        }
+    });
+    assert_eq!(step, Step::NotArrived);
+    assert_eq!(droop.run.samples, 65);
+    assert_eq!((droop.run.min, droop.run.max), (2_644_889, 2_651_596));
+    assert!(droop.holds(target_r3, &span, true));
+
+    // Rung 0 (810_000) -> Rung 1 (2_379_000): 12 initial samples at 810_000, then 65 samples
+    // oscillating 2_370_936..2_371_985 (-0.339 % to -0.295 %).
+    let target_r1 = rungs[1].clocks[0];
+    let begun_r1 = Droop::begin(true, rungs, 1);
+    assert_eq!(begun_r1.floor, 2_359_968);
+    let (step, span, droop, _) = watched_droop(begun_r1, target_r1, 106, |index, _| {
+        if index < 12 {
+            810_000
+        } else if index % 2 == 0 {
+            2_370_936
+        } else {
+            2_371_985
+        }
+    });
+    assert_eq!(step, Step::NotArrived);
+    assert_eq!(droop.run.samples, 65);
+    assert_eq!((droop.run.min, droop.run.max), (2_370_936, 2_371_985));
+    assert!(droop.holds(target_r1, &span, true));
+
+    // Rung 0 -> Rung 3 bouncing across the -0.2 % line (2_646_000 and 2_652_000, switching
+    // every 500 ms so Arrival never stabilizes for 1300 ms).
+    let (step, span, droop, _) = watched_droop(begun_r3, target_r3, 106, |_, ms| {
+        if (ms / 500) % 2 == 0 {
+            2_646_000
+        } else {
+            2_652_000
+        }
+    });
+    assert_eq!(step, Step::NotArrived);
+    assert!(droop.holds(target_r3, &span, true));
+}
+
+#[test]
+fn anything_else_under_droop_stays_a_failure() {
+    let rungs_07 = &gp100_ladder::LADDER_07;
+    let target_r3 = rungs_07[3].clocks[0];
+    let begun_r3 = Droop::begin(true, rungs_07, 3);
+    let floor_r3 = begun_r3.floor;
+    assert_eq!(floor_r3, 2_637_265);
+
+    // Card 07 Rung 0 -> Rung 3 stuck at adjacent Rung 2 (2_632_000 or 2_637_264, right at
+    // prev + 0.2 %): rejected.
+    for stuck in [2_632_000u32, 2_637_264] {
+        let (step, span, droop, _) = watched_droop(begun_r3, target_r3, 106, |_, _| stuck);
+        assert_eq!(step, Step::NotArrived);
+        assert_eq!(droop.run.samples, 0);
+        assert!(!droop.holds(target_r3, &span, true));
+    }
+
+    // Card 0a report 52 (2_505_907..2_505_953 moving 0x2d -> 0x2e 2_531_000): rejected by Droop
+    // (strictly handled by Low).
+    let plan = plan_0a();
+    let target_2e = plan.rungs[0x2e].clocks[0];
+    let mut droop_0a = Droop::begin(true, plan.rungs, 0x2e);
+    assert_eq!(droop_0a.floor, 2_510_752);
+    for index in 0..75u32 {
+        droop_0a.feed(if index % 3 == 0 { 2_505_907 } else { 2_505_953 });
+    }
+    assert_eq!(droop_0a.run.samples, 0);
+    assert!(!droop_0a.holds(target_2e, &report_52_span(), true));
+
+    // Overshoot above target + 0.2 % (2_662_314 allowed, 2_662_315 resets tail run).
+    let (_, span, droop, _) = watched_droop(begun_r3, target_r3, 106, |index, _| {
+        if index == 60 {
+            2_662_315
+        } else {
+            2_650_000
+        }
+    });
+    assert_eq!(droop.run.samples, 16);
+    assert!(!droop.holds(target_r3, &span, true));
+    let (_, span, droop, _) = watched_droop(begun_r3, target_r3, 106, |index, _| {
+        if index == 60 {
+            2_662_314
+        } else {
+            2_650_000
+        }
+    });
+    assert_eq!(droop.run.samples, 77);
+    assert!(droop.holds(target_r3, &span, true));
+
+    // Excessive jitter (> 0.5 % p-p = 13_285 kHz on 2_657_000): 2_638_000..2_652_000 (14_000)
+    // fails; 2_638_000..2_651_285 (13_285) holds.
+    let (_, span, droop, _) = watched_droop(begun_r3, target_r3, 106, |index, _| {
+        if index % 2 == 0 {
+            2_638_000
+        } else {
+            2_652_000
+        }
+    });
+    assert!(!droop.holds(target_r3, &span, true));
+    let (_, span, droop, _) = watched_droop(begun_r3, target_r3, 106, |index, _| {
+        if index % 2 == 0 {
+            2_638_000
+        } else {
+            2_651_285
+        }
+    });
+    assert!(droop.holds(target_r3, &span, true));
+
+    // Too few tail samples (39 < MIN_SAMPLES) and late drop to 810_000 resetting the tail run.
+    let (_, span, droop, _) = watched_droop(begun_r3, target_r3, 106, |index, _| {
+        if index < 38 {
+            810_000
+        } else {
+            2_648_000
+        }
+    });
+    assert_eq!(droop.run.samples, 39);
+    assert!(!droop.holds(target_r3, &span, true));
+    let (_, span, droop, _) = watched_droop(begun_r3, target_r3, 106, |index, _| {
+        if index == 60 {
+            810_000
+        } else {
+            2_648_000
+        }
+    });
+    assert_eq!(droop.run.samples, 16);
+    assert!(!droop.holds(target_r3, &span, true));
+
+    // Any refused sample or any 0 sample anywhere in span (even before the steady tail) fails.
+    let (_, span_ok, droop_ok, _) = watched_droop(begun_r3, target_r3, 106, |_, _| 2_648_000);
+    assert!(droop_ok.holds(target_r3, &span_ok, true));
+    // A rail reading that is not the target rung's target (or voltage request not sent first).
+    assert!(!droop_ok.holds(target_r3, &span_ok, false));
+    let mut span_refused = span_ok;
+    span_refused.refused = true;
+    assert!(!droop_ok.holds(target_r3, &span_refused, true));
+    let (_, span_zero, droop_zero, _) = watched_droop(begun_r3, target_r3, 106, |index, _| {
+        if index == 0 {
+            0
+        } else {
+            2_648_000
+        }
+    });
+    assert_eq!((span_zero.zeros, droop_zero.run.samples), (1, 76));
+    assert!(!droop_ok.holds(target_r3, &span_zero, true));
+
+    // Non-limit or downward, rung 0, or out-of-range rung -> Droop::NONE.
+    assert_eq!(Droop::begin(false, rungs_07, 3), Droop::NONE);
+    assert_eq!(Droop::begin(true, rungs_07, 0), Droop::NONE);
+    assert_eq!(Droop::begin(true, rungs_07, 99), Droop::NONE);
+    assert_eq!(droop_floor(&rungs_07[..3], 3), 0);
+    assert_eq!(Droop::begin(true, &rungs_07[..3], 3), Droop::NONE);
+    let mut none = Droop::NONE;
+    none.feed(2_648_000);
+    assert_eq!(none, Droop::NONE);
+    assert!(!none.holds(target_r3, &span_ok, true));
+    assert!(!droop_ok.holds(rungs_07[1].clocks[0], &span_ok, true));
+}
+
+#[test]
+fn droop_floor_never_accepts_previous_rung_across_all_ladders() {
+    let ladders: [&[Rung]; 6] = [
+        &gp100_ladder::LADDER_01,
+        &gp100_ladder::LADDER_02,
+        &gp100_ladder::LADDER_03,
+        &gp100_ladder::LADDER_07,
+        &gp100_ladder::LADDER_09,
+        &gp100_ladder::LADDER_0A,
+    ];
+    for rungs in ladders {
+        assert_eq!(droop_floor(rungs, 0), 0);
+        for to in 1..rungs.len() {
+            let target = rungs[to].clocks[0];
+            let prev = rungs[to - 1].clocks[0];
+            let prev_high = prev.saturating_add(tolerance(prev));
+            let floor = droop_floor(rungs, to);
+            let mut steady = Span::NEW;
+            for _ in 0..MIN_SAMPLES {
+                steady.feed(prev_high);
+            }
+            if floor != 0 {
+                assert!(floor > prev_high);
+                assert!(floor < target.saturating_sub(tolerance(target)));
+                assert!(!droop_held_low(floor, target, &steady, &steady));
+            } else {
+                let droop = Droop::begin(true, rungs, to);
+                assert_eq!(droop, Droop::NONE);
+                assert!(!droop.holds(target, &steady, true));
+            }
+        }
+    }
 }

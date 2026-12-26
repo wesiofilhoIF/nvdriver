@@ -689,3 +689,18 @@ fn limit_leg_back_preserves_emergency_flag() {
         after(Some(3), 0, Then::BackHeld)
     );
 }
+
+#[test]
+fn fallback_leg_held_low_never_counts_as_arrived() {
+    let normal_back = leg(3, 0).back();
+    let emergency_back = LimitLeg {
+        emergency: true,
+        ..leg(3, 0).back()
+    };
+    for back in [normal_back, emergency_back] {
+        assert_eq!(
+            after_leg(back, LegEnd::HeldLow),
+            after(Some(3), Outcome::NotArrived as u32, Then::Release)
+        );
+    }
+}
