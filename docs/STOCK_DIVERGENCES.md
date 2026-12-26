@@ -5053,3 +5053,14 @@ Existing entries keep their original numbers.
   requests an unimplemented instruction and sees `INVALID_ARGUMENT`.
 - **Code:** `src/nvidia/src/rmapi/nvml_ctrl.rs` (`thermal_system_execute_v2`).
 - **Status:** open.
+
+## GP100 PMU clock plan and thermal safety
+
+### SD-2277a — GP100 refuses new compute allocations once `gp100_safety_fault` latches
+
+- **Stock**: Stock 580 (`nvidia.ko` `RM_ALLOC` + signed PMU PMGR/THERM firmware loops) keeps power capping and thermal throttling inside opaque PMU firmware and does not gate host `RM_ALLOC` for compute channel/TSG classes on a host clock-plan hold state; likely because stock's closed firmware retains autonomous hardware throttling regardless of host hold ticks.
+- **nvdriver**: Once `gp100_safety_fault` latches after an unconfirmed non-teardown clock-plan exit or a failed emergency thermal/power clock drop, `nv_rs_rmapi_execute` refuses new GP100 compute channel/TSG allocations (`RM_ALLOC` for `gp100_idle::client_start_class`) with `status::INVALID_STATE` (`0x40`) until device removal, module reload, or reboot.
+- **Why**: Keeps new compute workloads from launching on a GPU whose host-managed clock/voltage hold ended without a verified descent to or below the safe floor, or where an emergency thermal/power reduction could not be applied.
+- **Suspect it when**: New GP100 compute channel or TSG allocations fail with `NV_ERR_INVALID_STATE` (`0x40`) after a kernel log error from `nv_rs_gp100_limit_log` event 13.
+- **Code**: `src/nvidia/kernel/rmapi_node.rs` (`gp100_set_safety_fault`, `nv_rs_rmapi_execute`), `src/nvidia/kernel/gp100_pmu.rs` (`Rtos::latch_safety_fault`), `src/nvidia/kernel/gp107_firmware.rs`, `src/nvidia/kernel/adapter_start.rs`.
+- **Status**: Open.

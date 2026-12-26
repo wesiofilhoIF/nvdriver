@@ -95,6 +95,8 @@ unsafe extern "C" {
     fn nv_rs_gp100_pmu_idle_s() -> u32;
     fn nv_rs_gp100_idle_wake_alloc() -> u32;
     fn nv_rs_gp100_pwr_cap() -> u32;
+    fn nv_rs_gp100_pmu_i2c() -> u32;
+    fn nv_rs_gp100_pmgr() -> u32;
     fn nv_rs_gp100_util() -> u32;
     fn nv_rs_gp100_thermal_c() -> u32;
     fn nv_rs_pci_read32(pci: *mut c_void, offset: u64, value: *mut u32) -> i32;
@@ -1070,6 +1072,12 @@ pub(crate) unsafe fn choose_plan(pci: *mut c_void) -> (Choice, u8) {
         let address = known.then_some((domain, bus, dev, func));
         let plan_top = unsafe { nv_rs_gp100_pmu_plan_top() };
         plan_default::check_card_with_ladder(address, pci_ids(pci), plan_top, ladder_parameter())?;
+        // SAFETY: read-only kernel module parameter getters.
+        plan_default::check_power_cap(
+            unsafe { nv_rs_gp100_pwr_cap() },
+            unsafe { nv_rs_gp100_pmu_i2c() },
+            unsafe { nv_rs_gp100_pmgr() },
+        )?;
         let mut name = [0u8; gp100_replay::IMAGE_NAME_BYTES];
         let used = gp100_replay::image_name(bus, &mut name);
         let file = unsafe { FirmwareBytes::request_nowarn(pci, &name[..used]) };
@@ -1337,6 +1345,11 @@ pub(crate) struct Rtos {
     /// `gp100_pmu_i2c`: P100 board power session over the LS PMU I2C RPC (null when off or
     /// not a P100 with the VBIOS layout); owned allocation, freed in `RtosStorage::drop`.
     i2c: *mut crate::gp100_pmu_i2c::Session,
+    /// Consecutive failed attempts to apply an emergency thermal or power-cap clock reduction.
+    emergency: gp100_app_clock::EmergencyBudget,
+    /// True once an unrecoverable emergency reduction failure ended the hold; prevents new
+    /// compute allocations on this GPU until reload/reboot.
+    safety_fault: bool,
 }
 
 /// `Rtos::idle_engines` before the device info was read.
@@ -1519,8 +1532,11 @@ impl RtosStorage {
                 ceiling: 0,
                 limit: None,
                 idle: false,
+                emergency: false,
             });
             (&raw mut (*rtos).watch_started_ns).write(0);
+            (&raw mut (*rtos).emergency).write(gp100_app_clock::EmergencyBudget::NEW);
+            (&raw mut (*rtos).safety_fault).write(false);
             let (pmgr, options) = pmgr::start(pci, mode, settings.step, plan.is_some());
             (&raw mut (*rtos).pmgr).write(pmgr);
             (&raw mut (*rtos).pmgr_issued).write(false);
@@ -1732,10 +1748,8 @@ impl Rtos {
         }
         // Stop the PMU first so nothing drives the PWM while it is restored (the guard first, so
         // its callback cannot run during this reset).
-        self.retire_guard();
-        let _ = reset_pmu(guard);
-        self.running = false;
-        self.restore_rails(guard);
+        self.latched |= gp100_guard::state::TRIPPED;
+        self.retire_reset_and_restore(guard);
         self.fail(phase, -5)
     }
 
@@ -1752,13 +1766,13 @@ impl Rtos {
             .map_or(0, |guard| guard.retire() & gp100_guard::state::LATCHED)
     }
 
-    /// Best-effort guard retire, PMU reset, and rail restore when the guard latched without
-    /// `TRIPPED` (`LOST` or `HALTED`). Clears `self.running` only if `reset_pmu` succeeds so a
-    /// subsequent `Rtos::stop` still retries and propagates any `-110` scrub timeout before ACR
-    /// unload.
+    /// Best-effort guard retire, PMU reset, and rail restore shared by `trip`, `check`
+    /// (when the guard latched without `TRIPPED`, i.e. `LOST` or `HALTED`), and `stop`.
+    /// Clears `self.running` only if `reset_pmu` succeeds so a subsequent `Rtos::stop` still
+    /// retries and propagates any `-110` scrub timeout before ACR unload.
     fn retire_reset_and_restore(&mut self, guard: &mut LockedGpuRegisters) {
         self.retire_guard();
-        if self.running && reset_pmu(guard).is_ok() {
+        if reset_pmu(guard).is_ok() {
             self.running = false;
         }
         self.restore_rails(guard);
@@ -3493,6 +3507,12 @@ impl Rtos {
             self.hub_restore(aperture.guard, hub_at::CLIMB);
             let (after, down) = walked?;
             self.end_hold(reason, rung, started, after, down);
+            let floor = self
+                .plan
+                .map_or(0, |p| gp100_app_clock::floor_rung(p.rungs));
+            if gp100_app_clock::hold_end_faults(false, down, Some(after), floor) {
+                self.latch_safety_fault(self.rung_mhz(after), 0, 5);
+            }
         }
         Ok(completed)
     }
@@ -4049,6 +4069,27 @@ impl Rtos {
         self.holding
     }
 
+    /// True once an unconfirmed or failed hold end latched a safety fault.
+    pub(crate) fn safety_fault(&self) -> bool {
+        self.safety_fault
+    }
+
+    fn rung_mhz(&self, rung: usize) -> u32 {
+        self.plan
+            .map(|plan| plan.rungs)
+            .or_else(|| self.card_ladder())
+            .and_then(|rungs| rungs.get(rung))
+            .map_or(0, |rung| gp100_app_clock::shown_khz(rung.clocks[0]) / 1000)
+    }
+
+    fn latch_safety_fault(&mut self, from_mhz: u32, to_mhz: u32, reason: u32) {
+        if !self.safety_fault {
+            self.safety_fault = true;
+            // SAFETY: `self.pci` is valid for the lifetime of `Rtos`.
+            unsafe { nv_rs_gp100_limit_log(self.pci, 13, from_mhz, to_mhz, reason) };
+        }
+    }
+
     /// The application clock limit in force for the next `hold_tick` (kHz of the doubled GPC
     /// clock; None: none). Only stored here; the tick moves.
     pub(crate) fn set_clock_limit(&mut self, khz: Option<u32>) {
@@ -4299,15 +4340,12 @@ impl Rtos {
         for value in [failed as u32, held as u32, lowered as u32, count] {
             note(self.pci, note::LIMIT_CEILING, value);
         }
-        let mhz = |rung: usize| {
-            plan.rungs.get(rung).map_or(0, |rung| gp100_app_clock::shown_khz(rung.clocks[0]) / 1000)
-        };
-        let (asked, now) = (mhz(failed), mhz(held));
+        let (asked, now) = (plan_rung_mhz(plan, failed), plan_rung_mhz(plan, held));
         unsafe {
             nv_rs_gp100_limit_log(self.pci, 1, asked, now, 0);
             match after {
                 gp100_app_clock::AfterUpFailure::Lowered(_) => {
-                    nv_rs_gp100_limit_log(self.pci, 2, asked, now, mhz(lowered));
+                    nv_rs_gp100_limit_log(self.pci, 2, asked, now, plan_rung_mhz(plan, lowered));
                 }
                 gp100_app_clock::AfterUpFailure::Stopped => {
                     nv_rs_gp100_limit_log(self.pci, 3, asked, now, count);
@@ -4336,20 +4374,24 @@ impl Rtos {
     }
 
     /// A limit move down from `held` to `failed` did not arrive and the way back to `held` did
-    /// (the failed rung is blocked by the caller): one kernel warning (`nv_rs_gp100_limit_log`
-    /// 4); when it was the idle drop, idle clocks end for this hold (`IDLE_OFF` reason 3,
-    /// warning 5).
+    /// (the failed rung is blocked by the caller when non-emergency): one kernel warning
+    /// (`nv_rs_gp100_limit_log` 4, omitted on emergency moves where event 13 handles escalation);
+    /// when it was the idle drop, idle clocks end for this hold (`IDLE_OFF` reason 3, warning 5).
     #[inline(never)]
-    fn failed_down(&mut self, plan: &Plan, held: usize, failed: usize, idle: bool) {
-        let mhz = |rung: usize| {
-            plan.rungs.get(rung).map_or(0, |rung| gp100_app_clock::shown_khz(rung.clocks[0]) / 1000)
-        };
-        let (asked, now) = (mhz(failed), mhz(held));
+    fn failed_down(
+        &mut self,
+        plan: &Plan,
+        held: usize,
+        failed: usize,
+        idle: bool,
+        emergency: bool,
+    ) {
+        let (asked, now) = (plan_rung_mhz(plan, failed), plan_rung_mhz(plan, held));
         if idle && failed == 0 {
             self.idle_off(3, failed as u32);
             self.idle_watch = IdleWatch::NEW;
             unsafe { nv_rs_gp100_limit_log(self.pci, 5, asked, now, 0) };
-        } else {
+        } else if !emergency {
             unsafe { nv_rs_gp100_limit_log(self.pci, 4, asked, now, 0) };
         }
     }
@@ -4379,28 +4421,39 @@ impl Rtos {
         };
         let engaged = self.governor.ceiling().is_none();
         let decision = self.governor.tick(input);
-        let mhz = |rung: usize| {
-            plan.rungs.get(rung).map_or(0, |rung| gp100_app_clock::shown_khz(rung.clocks[0]) / 1000)
-        };
         let none = u32::MAX;
         let cap = cap_mw.unwrap_or(0);
         let (kind, mean, from, to, line) = match decision {
             gp100_power_cap::Decision::None => return,
-            gp100_power_cap::Decision::Down { from, to, mean_mw } => {
-                (1, mean_mw, from as u32, to as u32, engaged.then(|| (1, mhz(to))))
-            }
+            gp100_power_cap::Decision::Down { from, to, mean_mw } => (
+                1,
+                mean_mw,
+                from as u32,
+                to as u32,
+                engaged.then(|| (1, plan_rung_mhz(&plan, to))),
+            ),
             gp100_power_cap::Decision::Up { from, to, mean_mw } => {
                 (2, mean_mw, from as u32, to as u32, None)
             }
             gp100_power_cap::Decision::Released { mean_mw } => {
                 (3, mean_mw, self.rung, none, Some((3, 0)))
             }
-            gp100_power_cap::Decision::Floor { rung, mean_mw } => {
-                (4, mean_mw, rung as u32, rung as u32, Some((4, mhz(rung))))
-            }
+            gp100_power_cap::Decision::Floor { rung, mean_mw } => (
+                4,
+                mean_mw,
+                rung as u32,
+                rung as u32,
+                Some((4, plan_rung_mhz(&plan, rung))),
+            ),
             gp100_power_cap::Decision::Lost { ceiling } => {
                 let to = ceiling.map_or(none, |rung| rung as u32);
-                (5, 0, self.rung, to, Some((5, ceiling.map_or(0, mhz))))
+                (
+                    5,
+                    0,
+                    self.rung,
+                    to,
+                    Some((5, ceiling.map_or(0, |rung| plan_rung_mhz(&plan, rung)))),
+                )
             }
         };
         for value in [kind, mean, cap, from, to] {
@@ -4436,7 +4489,7 @@ impl Rtos {
         let (kind, shown, ceiling, line) = match decision {
             gp100_thermal::Decision::None => return,
             gp100_thermal::Decision::Engaged { celsius } => {
-                let mhz = plan.rungs.get(floor).map_or(0, |rung| rung.clocks[0] / 2000);
+                let mhz = plan_rung_mhz(&plan, floor);
                 (1, celsius, floor as u32, Some((9, celsius, mhz)))
             }
             gp100_thermal::Decision::Released { celsius, ms, .. } => {
@@ -4444,7 +4497,7 @@ impl Rtos {
                 (2, celsius, u32::MAX, Some((10, celsius, seconds)))
             }
             gp100_thermal::Decision::Lost => {
-                let mhz = plan.rungs.get(floor).map_or(0, |rung| rung.clocks[0] / 2000);
+                let mhz = plan_rung_mhz(&plan, floor);
                 (3, u32::MAX, floor as u32, Some((12, 0, mhz)))
             }
         };
@@ -4573,10 +4626,16 @@ impl Rtos {
         let target = gp100_idle::target_limit(self.clock_limit, idle, plan.rungs[0].clocks[0]);
         // The power cap governor's ceiling too (`gp100_pwr_cap`), never above the others, and
         // the thermal ceiling (`gp100_thermal`: the floor rung while hot or sensor reading lost).
+        let floor = gp100_app_clock::floor_rung(plan.rungs);
         let lowered = self.governor.apply(self.up_failures.ceiling(ceiling));
-        let lowered = self.thermal.apply(lowered, gp100_app_clock::floor_rung(plan.rungs));
+        let lowered = self.thermal.apply(lowered, floor);
+        let safety_ceiling = self.thermal.apply(self.governor.apply(ceiling), floor);
         // Not below the floor rung (`LIMIT_FLOOR_KHZ`), except for the idle drop.
         let to = gp100_app_clock::target_rung(plan.rungs, lowered, target, idle);
+        let emergency = gp100_app_clock::is_safety_reduction(from, to, safety_ceiling);
+        if from <= safety_ceiling {
+            self.emergency.clear();
+        }
         if stopped && to > from {
             return;
         }
@@ -4592,16 +4651,25 @@ impl Rtos {
             self.limit_skipped = 0;
             return;
         }
-        if self.limit_blocked.is_some_and(|blocked| blocked.blocks(to, limit)) {
+        if self
+            .limit_blocked
+            .is_some_and(|blocked| blocked.blocks_move(to, limit, emergency))
+        {
             return;
         }
-        let skip = if self.ctrl_on {
-            Some(1)
-        } else if self.transport.is_null() {
+        let skip = if self.transport.is_null() {
             Some(2)
         } else {
+            // SAFETY: `self.transport` is non-null, initialized in `allocate_transport`, and
+            // remains valid for the lifetime of `Rtos`.
             let transport = unsafe { &*self.transport };
-            (!transport.is_ready() || transport.has_failed()).then_some(2)
+            if !transport.is_ready() || transport.has_failed() {
+                Some(2)
+            } else if self.ctrl_on {
+                Some(1)
+            } else {
+                None
+            }
         };
         let raw = match skip {
             Some(_) => core::ptr::null_mut(),
@@ -4615,6 +4683,14 @@ impl Rtos {
                 for value in [reason, from as u32, to as u32] {
                     note(self.pci, note::LIMIT_SKIPPED, value);
                 }
+            }
+            if emergency && (skip == Some(2) || self.emergency.record_failure()) {
+                self.latch_safety_fault(
+                    plan_rung_mhz(&plan, from),
+                    plan_rung_mhz(&plan, to),
+                    reason,
+                );
+                self.release(aperture, HoldEnd::Failure);
             }
             return;
         }
@@ -4631,6 +4707,7 @@ impl Rtos {
             ceiling,
             limit,
             idle,
+            emergency,
         };
         let started_ns = LinuxClock.monotonic_ns();
         if self.leg_begin(aperture, &plan, leg, &at, started_ns, raw) {
@@ -4706,6 +4783,9 @@ impl Rtos {
             self.rung = rung as u32;
             // A destination recorded after a failed arrival is not a confirmed rung.
             self.rung_verified = matches!(end, LegEnd::Arrived) && rung == leg.rungs().1;
+        } else if matches!(end, LegEnd::Error { .. }) {
+            // An interrupted move (including from rung 0) must never reuse a stale `rung_verified`.
+            self.rung_verified = false;
         }
         let (from, to) = (leg.from, leg.to);
         let blocked = gp100_app_clock::Blocked {
@@ -4713,18 +4793,38 @@ impl Rtos {
             limit: leg.limit,
             at_ms: now_ms(),
         };
+        let mut emergency_escalate = false;
         match then {
             Then::ArrivedUp => self.up_failures.arrived_up(),
-            Then::Block => self.limit_blocked = Some(blocked),
-            Then::BackHeld => {
-                self.limit_blocked = Some(blocked);
-                if to > from {
-                    self.lower_ceiling(plan, from, to);
+            Then::Block | Then::BackHeld => {
+                if leg.emergency {
+                    if self.limit_blocked.is_some_and(|b| b.rung == to) {
+                        self.limit_blocked = None;
+                    }
+                    emergency_escalate = self.emergency.record_failure();
                 } else {
-                    self.failed_down(plan, from, to, leg.idle);
+                    self.limit_blocked = Some(blocked);
+                }
+                if then == Then::BackHeld {
+                    if to > from {
+                        self.lower_ceiling(plan, from, to);
+                    } else {
+                        self.failed_down(plan, from, to, leg.idle, leg.emergency);
+                    }
                 }
             }
-            Then::Hold | Then::HeldLow | Then::Back | Then::Release | Then::Tripped => {}
+            Then::Hold => {
+                if leg.leg == Leg::Limit && leg.emergency && self.rung as usize <= to {
+                    self.emergency.clear();
+                    if self.limit_blocked.is_some_and(|b| b.rung == to) {
+                        self.limit_blocked = None;
+                    }
+                }
+            }
+            Then::Release if leg.emergency => {
+                emergency_escalate = true;
+            }
+            Then::HeldLow | Then::Back | Then::Release | Then::Tripped => {}
         }
         let code_note = match leg.leg {
             Leg::Limit => note::LIMIT_DONE,
@@ -4743,6 +4843,13 @@ impl Rtos {
             && then == Then::Hold;
         if idle_arrival {
             self.pace_idle();
+        }
+        if emergency_escalate {
+            self.latch_safety_fault(plan_rung_mhz(plan, from), plan_rung_mhz(plan, to), 4);
+            // SAFETY: `raw` was exclusively allocated by `nv_rs_rom_buffer_alloc` and not
+            // transferred to `leg.back()` or `self.watch_buffer`.
+            unsafe { nv_rs_rom_buffer_free(raw.cast()) };
+            return true;
         }
         if let (Then::Back, Some(point)) = (then, point) {
             // Sent: the card is taken as at `to` until the way back arrives.
@@ -5052,6 +5159,42 @@ impl Rtos {
         self.free_watch_buffer();
         self.note_samples();
         let rung = self.rung as usize;
+        self.finish_aborted_hold(rung, self.rung_mhz(rung));
+    }
+
+    /// Ends the hold with register I/O when `Aperture::close` fails with a non-`-ENODEV` error
+    /// (e.g. `-EIO` PRAMIN readback mismatch while BAR0 is still reachable): retires the guard,
+    /// then resets the PMU and restores the rails, restores the divider, shuts down the transport,
+    /// notes `HOLD_END(Failure)` if a hold was active, and latches a safety fault.
+    #[inline(never)]
+    pub(crate) fn abort_hold_with_io(&mut self, guard: &mut LockedGpuRegisters) {
+        let rung = self.rung as usize;
+        let rung_mhz = self.rung_mhz(rung);
+        let was_holding = self.holding;
+        self.holding = false;
+        self.ctrl_on = false;
+        self.free_watch_buffer();
+        if was_holding {
+            self.note_samples();
+        }
+        if was_holding || self.running || self.guard.is_some() {
+            self.latched |= gp100_guard::state::TRIPPED;
+            self.retire_reset_and_restore(guard);
+            self.hub_restore(guard, hub_at::TRIP);
+        }
+        if was_holding {
+            self.finish_aborted_hold(rung, rung_mhz);
+        } else {
+            if !self.transport.is_null() {
+                // SAFETY: `self.transport` was initialized in `allocate_transport`, remains valid
+                // until `RtosStorage::drop`, and `&mut self` grants exclusive access.
+                unsafe { &mut *self.transport }.shut_down();
+            }
+            self.latch_safety_fault(rung_mhz, 0, 7);
+        }
+    }
+
+    fn finish_aborted_hold(&mut self, rung: usize, rung_mhz: u32) {
         if !self.transport.is_null() {
             // SAFETY: `self.transport` was initialized in `allocate_transport`, remains valid
             // until `RtosStorage::drop`, and `&mut self` grants exclusive access.
@@ -5062,6 +5205,7 @@ impl Rtos {
         note(self.pci, note::HOLD_END, elapsed_ms(self.hold_ns));
         note(self.pci, note::HOLD_END, NO_RUNG);
         note(self.pci, note::HOLD_END, 0);
+        self.latch_safety_fault(rung_mhz, 0, 7);
     }
 
     /// The guard latched during the hold (or process context tripped): for `TRIPPED`, the
@@ -5078,6 +5222,8 @@ impl Rtos {
         self.ctrl_on = false;
         self.note_samples();
         let rung = self.rung as usize;
+        let rung_mhz = self.plan.map_or(0, |plan| plan_rung_mhz(&plan, rung));
+        self.latch_safety_fault(rung_mhz, 0, 6);
         if !self.transport.is_null() {
             unsafe { &mut *self.transport }.shut_down();
         }
@@ -5277,6 +5423,11 @@ impl Rtos {
         let since = self.hold_ns;
         let rungs = self.card_ladder();
         let _ = self.check(aperture.guard, 16);
+        let teardown = reason == HoldEnd::Teardown;
+        let floor = self
+            .plan
+            .map_or(0, |plan| gp100_app_clock::floor_rung(plan.rungs));
+        let held_mhz = self.rung_mhz(held);
         let tripped = self.tripped();
         if self.transport.is_null() || tripped {
             let at = if tripped { hub_at::TRIP } else { hub_at::DOWN };
@@ -5288,22 +5439,27 @@ impl Rtos {
             note(self.pci, note::HOLD_END, NO_RUNG);
             note(self.pci, note::HOLD_END, 0);
             self.stuck = !tripped && held != 0;
+            if gp100_app_clock::hold_end_faults(teardown, false, None, floor) {
+                self.latch_safety_fault(held_mhz, 0, 5);
+            }
             return;
         }
         let transport = unsafe { &mut *self.transport };
-        let (Some(rungs), true) = (rungs, transport.is_ready()) else {
+        let raw = match (rungs, transport.is_ready() && !transport.has_failed()) {
+            (Some(_), true) => {
+                unsafe { nv_rs_rom_buffer_alloc(gp100_replay::MAX_REQUEST) }.cast::<u8>()
+            }
+            _ => core::ptr::null_mut(),
+        };
+        let (Some(rungs), false) = (rungs, raw.is_null()) else {
             self.hub_restore(aperture.guard, hub_at::DOWN);
             transport.shut_down();
             self.end_hold(reason, held, since, held, false);
+            if gp100_app_clock::hold_end_faults(teardown, false, None, floor) {
+                self.latch_safety_fault(held_mhz, 0, 5);
+            }
             return;
         };
-        let raw = unsafe { nv_rs_rom_buffer_alloc(gp100_replay::MAX_REQUEST) }.cast::<u8>();
-        if raw.is_null() {
-            self.hub_restore(aperture.guard, hub_at::DOWN);
-            transport.shut_down();
-            self.end_hold(reason, held, since, held, false);
-            return;
-        }
         let buffer = unsafe { &mut *raw.cast::<[u8; gp100_replay::MAX_REQUEST]>() };
         let margin_uv = self.margin_uv;
         let at = match self.plan {
@@ -5316,21 +5472,27 @@ impl Rtos {
             Ok(()) => self.descend(aperture, transport, buffer, rungs, held, at),
             Err(error) => Err(error),
         };
-        // Stock unloads PMGR after its last point (`gp100_pmgr`); a trip in it is seen below.
+        // Stock unloads PMGR after its last point (`gp100_pmgr`); a trip or async guard latch in
+        // it is checked and seen below before judging whether descent was verified.
         if walked.is_ok() {
             let _ = self.pmgr_unload(aperture, transport, buffer);
         }
         unsafe { nv_rs_rom_buffer_free(raw.cast()) };
+        let _ = self.check(aperture.guard, 16);
         // Stock puts the divider back after its last point, before the PMU stops.
-        let at = if self.tripped() { hub_at::TRIP } else { hub_at::DOWN };
+        let tripped = self.tripped();
+        let at = if tripped { hub_at::TRIP } else { hub_at::DOWN };
         self.hub_restore(aperture.guard, at);
         transport.shut_down();
-        match walked {
-            Ok((after, down)) => self.end_hold(reason, held, since, after, down),
+        let (verified_down, final_rung) = match walked {
+            Ok((after, down)) => {
+                let verified_down = down && !tripped;
+                self.end_hold(reason, held, since, after, verified_down);
+                (verified_down, Some(after))
+            }
             Err(_) => {
                 // The guard latched or tripped during the walk (it restored the boot voltages
                 // and stopped the PMU), or a register access failed.
-                let tripped = self.tripped();
                 let reason = if tripped { HoldEnd::Trip } else { reason };
                 note(self.pci, note::HOLD_END, reason as u32);
                 note(self.pci, note::HOLD_END, held as u32);
@@ -5338,7 +5500,11 @@ impl Rtos {
                 note(self.pci, note::HOLD_END, self.rung);
                 note(self.pci, note::HOLD_END, 0);
                 self.stuck = !tripped && self.rung != 0;
+                (false, None)
             }
+        };
+        if gp100_app_clock::hold_end_faults(teardown, verified_down, final_rung, floor) {
+            self.latch_safety_fault(held_mhz, 0, 5);
         }
     }
 
@@ -5612,6 +5778,13 @@ fn gpu_temperature(guard: &mut LockedGpuRegisters) -> u32 {
         .ok()
         .and_then(nv_rs_core::gpu::hwmon_telemetry::sensor_celsius)
         .unwrap_or(u32::MAX)
+}
+
+/// Shown GPC clock in MHz for `rung` of `plan` (0 if out of range).
+fn plan_rung_mhz(plan: &Plan, rung: usize) -> u32 {
+    plan.rungs
+        .get(rung)
+        .map_or(0, |rung| gp100_app_clock::shown_khz(rung.clocks[0]) / 1000)
 }
 
 /// The monotonic clock in ms (`gp100_move_watch::Watch`).

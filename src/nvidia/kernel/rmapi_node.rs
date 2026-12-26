@@ -7683,6 +7683,22 @@ pub(crate) unsafe fn gp100_plan_state(
     }
 }
 
+/// GP100 clock plan: records or clears whether an unrecoverable emergency reduction fault
+/// ended the hold on `pci` (`GpuFacts::gp100_safety_fault`). The caller holds the RM API
+/// node's lock.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn gp100_set_safety_fault(pci: *mut core::ffi::c_void, fault: bool) {
+    // SAFETY: Caller holds the RM API node lock and passes a valid or null PCI token.
+    unsafe {
+        if let Some(facts) = facts_of(pci) {
+            facts.gp100_safety_fault = fault;
+        }
+    }
+}
+
+/// Refreshes live per-GPU temperature, NAFLL clocks, HBM2 MCLK, hardware GPU/memory
+/// utilization, rail voltage, and hardware board power draw into `GpuFacts`.
+///
 /// # Safety
 /// `pci` is null or a live PCI handle. Caller does not hold the node lock. Blocking
 /// callers hold the RM API lock. Parked runtime ticks use trylock so they can yield
@@ -8934,6 +8950,31 @@ pub(crate) unsafe fn deactivate_runtime(pci: *mut core::ffi::c_void) -> Result<(
     unsafe { deactivate_runtime_checked(pci, false) }
 }
 
+/// Clears per-runtime GPU facts on runtime deactivation. On GP100, `gp100_safety_fault`
+/// stays latched until device removal / module reload / reboot.
+#[cfg(not(nv_rs_edu_guest))]
+fn clear_runtime_facts(facts: &mut nv_rs_core::rmapi::gpu::GpuFacts, gp107: bool) {
+    facts.gv100_gr_static_info_loaded = false;
+    facts.video = None;
+    // GP100: the clock plan's hold ends with the runtime; the vpstate controls
+    // go back to the answers without the plan and telemetry falls back to NAFLL
+    // readback (or N/A if unreadable) (`gp100_plan_state`). The application clock
+    // asked for and any latched `gp100_safety_fault` are kept.
+    if facts.is_gp100() {
+        facts.gp100_plan = false;
+        facts.gp100_plan_held = false;
+        facts.live_gpc_khz = 0;
+        facts.live_xbar_khz = 0;
+        facts.live_sys_khz = 0;
+    }
+    if gp107 {
+        facts.gr_fs = None;
+    }
+    facts.gp104_topology = None;
+    facts.gr_pes = None;
+    facts.maxwell_thermal_limits = None;
+}
+
 /// Deactivates the live GV100/legacy/GSP-RM engine before teardown. With `lost` set the GPU is
 /// gone (removed or fatally errored): the runtime userd is revoked as lost so a later re-attach
 /// does not inherit its stale USERD, and the engine slot is torn down as usual.
@@ -9004,24 +9045,7 @@ pub(crate) unsafe fn deactivate_runtime_checked(
                 .as_mut()
                 .and_then(|node| node.gpus.facts_mut(gpu_id));
             if let Some(facts) = &mut facts {
-                facts.gv100_gr_static_info_loaded = false;
-                facts.video = None;
-                // GP100: the clock plan's hold ends with the runtime; the vpstate controls
-                // go back to the answers without the plan and the graphics clock to N/A
-                // (`gp100_plan_state`). The application clock asked for is kept.
-                if facts.is_gp100() {
-                    facts.gp100_plan = false;
-                    facts.gp100_plan_held = false;
-                    facts.live_gpc_khz = 0;
-                    facts.live_xbar_khz = 0;
-                    facts.live_sys_khz = 0;
-                }
-                if gp107 {
-                    facts.gr_fs = None;
-                }
-                facts.gp104_topology = None;
-                facts.gr_pes = None;
-                facts.maxwell_thermal_limits = None;
+                clear_runtime_facts(facts, gp107);
             }
             clear_live_fan_slot(facts, gpu_id);
             nv_rs_rmapi_node_unlock();
@@ -17217,6 +17241,38 @@ unsafe fn execute(
             escape,
             control_node,
         };
+        // stock divergence SD-92: refuse new GP100 compute starts once gp100_safety_fault latches.
+        #[cfg(not(nv_rs_edu_guest))]
+        if escape == nv_rs_core::rmapi::escape::RM_ALLOC && top.len() >= 0x20 {
+            let class = nv_rs_core::le::idx::u32(top, 12);
+            if nv_rs_core::gpu::gp100_idle::client_start_class(class)
+                && matches!(
+                    nv_rs_core::rmapi::escape::route(escape, top.len(), control_node, class),
+                    nv_rs_core::rmapi::escape::Route::Accept { .. }
+                )
+                && (&*node)
+                    .server
+                    .client_owned_by(nv_rs_core::le::idx::u32(top, 0), &caller)
+            {
+                if let Some(status_off) = nv_rs_core::rmapi::node::status_offset(escape, top.len())
+                {
+                    let params_slice = block(params, params_length);
+                    if let Some(gid) = (&*node).escape_target_gpu_id(escape, top, params_slice)
+                        && (&*node)
+                            .gpus
+                            .facts(gid)
+                            .is_some_and(|f| f.gp100_safety_fault)
+                    {
+                        nv_rs_core::le::idx::put_u32(
+                            top,
+                            status_off,
+                            nv_rs_core::rmapi::status::INVALID_STATE.0,
+                        );
+                        return 0;
+                    }
+                }
+            }
+        }
         let mut pending = UserWrites::default();
         let _ver_guard = if serves_negotiated_version_escape(escape, top) {
             Some(VersionLockGuard::acquire())
@@ -20297,6 +20353,191 @@ mod kernel_status_tests {
         assert!(kernel_status_is_failure(0x2b, 0xc570, 0x57));
         assert!(kernel_status_is_failure(0x2a, 0x00da_0003, 0x57));
         assert!(kernel_status_is_failure(0x2a, 0x00da_0004, 0x7b));
+    }
+}
+
+#[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
+mod gp100_safety_fault_tests {
+    use super::{
+        add_test_gpu, gp100_set_safety_fault, lock_test_engine_pool, nv_rs_rmapi_execute,
+        test_rmapi_node, RmapiWrite, TEST_PCI_GPU_ID,
+    };
+    use core::ffi::c_void;
+    use nv_rs_core::rmapi::{escape, status};
+
+    #[test]
+    fn safety_fault_refuses_compute_starts_while_allowing_queries_and_frees() {
+        unsafe extern "C" {
+            fn nv_rs_test_set_current_task(
+                active: bool,
+                tgid: u32,
+                start_time: u64,
+                uid: u32,
+                nice: i32,
+                has_desktop_cap: bool,
+            );
+            fn fixture_pci_create() -> *mut c_void;
+            fn fixture_pci_close(pci: *mut c_void) -> i32;
+        }
+
+        struct Guard(*mut c_void);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                TEST_PCI_GPU_ID.with(|cell| cell.set(None));
+                // SAFETY: the test holds `lock_test_engine_pool` and owns the fixture handle.
+                unsafe {
+                    let _ = fixture_pci_close(self.0);
+                }
+            }
+        }
+
+        const OWNER: u64 = 0xdead_5401;
+        const CLIENT: u32 = 0xc100_5401;
+        const DEV: u32 = 0x0080_5401;
+        const SUB: u32 = 0x2080_5401;
+
+        let _lock = lock_test_engine_pool();
+        // SAFETY: test-only current task stub.
+        unsafe { nv_rs_test_set_current_task(true, 5401, 1, 1000, 0, false) };
+        // SAFETY: fixture-only PCI handle; no hardware is reached.
+        let pci = unsafe { fixture_pci_create() };
+        assert!(!pci.is_null());
+        let _guard = Guard(pci);
+
+        let test_node = test_rmapi_node();
+        let gpu_id = add_test_gpu(test_node.node, 7, 0x15f8, 0x1300_00a1);
+        TEST_PCI_GPU_ID.with(|cell| cell.set(Some(gpu_id)));
+        // SAFETY: exclusive test access to `test_node`.
+        unsafe { (*test_node.node).gpu_open(0).unwrap() };
+
+        let exec = |control_node: bool, esc: u32, top: &mut [u8], params: &mut [u8]| -> i32 {
+            // SAFETY: RmapiWrite is plain old data; all-zero is a valid value.
+            let mut w: [RmapiWrite; 3] = unsafe { core::mem::zeroed() };
+            let mut wc = 0u32;
+            let mut bm = 0u32;
+            // SAFETY: `test_node.node` and local buffers are valid for the stated lengths.
+            unsafe {
+                nv_rs_rmapi_execute(
+                    test_node.node,
+                    OWNER,
+                    OWNER,
+                    false,
+                    control_node,
+                    u32::MAX,
+                    esc,
+                    top.as_mut_ptr(),
+                    top.len(),
+                    params.as_mut_ptr(),
+                    params.len(),
+                    core::ptr::null_mut(),
+                    0,
+                    w.as_mut_ptr(),
+                    &mut wc,
+                    core::ptr::null_mut(),
+                    &mut bm,
+                )
+            }
+        };
+
+        let alloc64 = |parent: u32, new: u32, class: u32, params: &mut [u8]| -> (i32, u32) {
+            let mut top = [0u8; 48];
+            top[0..4].copy_from_slice(&CLIENT.to_le_bytes());
+            top[4..8].copy_from_slice(&parent.to_le_bytes());
+            top[8..12].copy_from_slice(&new.to_le_bytes());
+            top[12..16].copy_from_slice(&class.to_le_bytes());
+            if !params.is_empty() {
+                top[16..24].copy_from_slice(&0x7000_0100u64.to_le_bytes());
+            }
+            let rc = exec(true, escape::RM_ALLOC, &mut top, params);
+            (rc, u32::from_le_bytes(top[40..44].try_into().unwrap()))
+        };
+
+        assert_eq!(alloc64(0, CLIENT, 0x41, &mut []), (0, 0));
+        let mut dp = [0u8; 56];
+        dp[4..8].copy_from_slice(&CLIENT.to_le_bytes());
+        dp[48] = 2;
+        assert_eq!(alloc64(CLIENT, DEV, 0x80, &mut dp), (0, 0));
+        assert_eq!(alloc64(DEV, SUB, 0x2080, &mut [0u8; 4]), (0, 0));
+
+        // Latch safety fault on the GP100 GPU.
+        // SAFETY: `pci` is a live fixture handle and `test_node` holds the test `Node`.
+        unsafe { gp100_set_safety_fault(pci, true) };
+        // SAFETY: exclusive test access to `test_node`.
+        let facts = unsafe { (*test_node.node).gpus.facts(gpu_id) }.unwrap();
+        assert!(facts.gp100_safety_fault);
+
+        // Compute start classes (TSG 0xa06c and Pascal GPFIFO 0xc06f) are refused cleanly
+        // with INVALID_STATE for both NVOS64 (0x30) and NVOS21 (0x20).
+        for (i, &class) in [0xa06cu32, 0xc06f].iter().enumerate() {
+            let handle = 0x5000 + i as u32;
+            let (rc, st) = alloc64(DEV, handle, class, &mut [0u8; 16]);
+            assert_eq!((rc, st), (0, status::INVALID_STATE.0), "class {class:#x}");
+
+            let mut top21 = [0u8; 32];
+            top21[0..4].copy_from_slice(&CLIENT.to_le_bytes());
+            top21[4..8].copy_from_slice(&DEV.to_le_bytes());
+            top21[8..12].copy_from_slice(&(handle + 0x10).to_le_bytes());
+            top21[12..16].copy_from_slice(&class.to_le_bytes());
+            top21[28..32].copy_from_slice(&0xeeee_eeeeu32.to_le_bytes());
+            let rc21 = exec(true, escape::RM_ALLOC, &mut top21, &mut []);
+            let st21 = u32::from_le_bytes(top21[28..32].try_into().unwrap());
+            assert_eq!((rc21, st21), (0, status::INVALID_STATE.0));
+
+            // Invalid node kind still fails route validation (-EINVAL, -22) without touching top.
+            let mut bad = [0u8; 48];
+            bad[0..4].copy_from_slice(&CLIENT.to_le_bytes());
+            bad[4..8].copy_from_slice(&DEV.to_le_bytes());
+            bad[8..12].copy_from_slice(&(handle + 0x20).to_le_bytes());
+            bad[12..16].copy_from_slice(&class.to_le_bytes());
+            bad[40..44].copy_from_slice(&0xeeee_eeeeu32.to_le_bytes());
+            assert_eq!(exec(false, escape::RM_ALLOC, &mut bad, &mut []), -22);
+            assert_eq!(
+                u32::from_le_bytes(bad[40..44].try_into().unwrap()),
+                0xeeee_eeee
+            );
+        }
+
+        // Non-compute allocations (e.g. 0x90f1 FERMI_VASPACE_A), read-only queries
+        // (RM_CONTROL), and RM_FREE continue to work.
+        const VA_SPACE: u32 = 0x90f1_5401;
+        assert_eq!(alloc64(DEV, VA_SPACE, 0x90f1, &mut [0u8; 56]), (0, 0));
+
+        let mut ctrl_top = [0u8; 32];
+        ctrl_top[0..4].copy_from_slice(&CLIENT.to_le_bytes());
+        ctrl_top[4..8].copy_from_slice(&SUB.to_le_bytes());
+        ctrl_top[8..12].copy_from_slice(&0x2080_0102u32.to_le_bytes());
+        ctrl_top[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+        ctrl_top[24..28].copy_from_slice(&564u32.to_le_bytes());
+        let mut ctrl_params = [0u8; 564];
+        ctrl_params[0..4].copy_from_slice(&1u32.to_le_bytes());
+        ctrl_params[4..8].copy_from_slice(&0x11u32.to_le_bytes());
+        assert_eq!(
+            exec(true, escape::RM_CONTROL, &mut ctrl_top, &mut ctrl_params),
+            0
+        );
+        assert_eq!(u32::from_le_bytes(ctrl_top[28..32].try_into().unwrap()), 0);
+
+        let mut free_top = [0u8; 16];
+        free_top[0..4].copy_from_slice(&CLIENT.to_le_bytes());
+        free_top[4..8].copy_from_slice(&DEV.to_le_bytes());
+        free_top[8..12].copy_from_slice(&VA_SPACE.to_le_bytes());
+        assert_eq!(exec(true, escape::RM_FREE, &mut free_top, &mut []), 0);
+        assert_eq!(u32::from_le_bytes(free_top[12..16].try_into().unwrap()), 0);
+
+        // Runtime deactivation (e.g. suspend/resume) clears active plan hold state but
+        // preserves `gp100_safety_fault` until device removal / module reload / reboot.
+        // SAFETY: `pci` is a live fixture handle and `test_node` holds the test `Node`.
+        unsafe { super::gp100_plan_state(pci, true, Some([1_000_000; 4])) };
+        // SAFETY: exclusive test access to `test_node`.
+        let facts = unsafe { (*test_node.node).gpus.facts_mut(gpu_id) }.unwrap();
+        super::clear_runtime_facts(facts, false);
+        assert!(!facts.gp100_plan);
+        assert!(!facts.gp100_plan_held);
+        assert!(facts.gp100_safety_fault);
+        assert_eq!(
+            alloc64(DEV, 0x5100, 0xa06c, &mut [0u8; 16]),
+            (0, status::INVALID_STATE.0)
+        );
     }
 }
 

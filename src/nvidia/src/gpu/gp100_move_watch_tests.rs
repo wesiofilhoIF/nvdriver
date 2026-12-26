@@ -192,6 +192,7 @@ fn leg(from: usize, to: usize) -> LimitLeg {
         ceiling: 49,
         limit: Some(2_227_000),
         idle: false,
+        emergency: false,
     }
 }
 
@@ -348,6 +349,7 @@ impl<'a> Card<'a> {
                 ceiling: self.plan.top,
                 limit: self.limit,
                 idle: self.idle,
+                emergency: false,
             };
             self.begin(leg, now);
         }
@@ -670,4 +672,20 @@ fn a_watch_without_gaps_is_judged_as_before() {
     };
     assert_eq!(step, Step::NotArrived);
     assert!(!watch.gapped());
+}
+
+#[test]
+fn limit_leg_back_preserves_emergency_flag() {
+    let emergency_down = LimitLeg {
+        emergency: true,
+        ..leg(3, 0)
+    };
+    let back = emergency_down.back();
+    assert_eq!(back.leg, Leg::Back);
+    assert!(back.emergency);
+    assert_eq!(back.rungs(), (0, 3));
+    assert_eq!(
+        after_leg(back, LegEnd::Arrived),
+        after(Some(3), 0, Then::BackHeld)
+    );
 }

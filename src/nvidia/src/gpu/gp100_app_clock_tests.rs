@@ -661,3 +661,92 @@ fn a_blocked_rung_is_tried_again_after_the_cooldown() {
     assert!(blocked.expired(7_000 + COOLDOWN_MS));
     assert_eq!(COOLDOWN_MS, 600_000);
 }
+
+#[test]
+fn emergency_safety_reduction_bypasses_blocked_rung_0_on_ladder_07() {
+    let plan = gp100_ladder::plan(0, 0x07, 0, 0, PlanTop::Stock).unwrap();
+    let floor = floor_rung(plan.rungs);
+    assert_eq!(floor, 0);
+    // Idle drop to rung 0 failed earlier and blocked rung 0 for COOLDOWN_MS.
+    let blocked = Blocked {
+        rung: 0,
+        limit: None,
+        at_ms: 1_000,
+    };
+    assert!(blocked.blocks(0, None));
+    assert!(blocked.blocks_move(0, None, false));
+    // Thermal / power-cap emergency reduction to rung 0 bypasses the 600 s block.
+    assert!(!blocked.blocks_move(0, None, true));
+    assert!(!blocked.blocks_move(0, Some(2_379_000), false));
+    assert!(!blocked.blocks_move(1, None, false));
+    // With an active -ac limit matching the blocked entry, emergency still bypasses it.
+    let limited = Blocked {
+        rung: 0,
+        limit: Some(2_379_000),
+        at_ms: 1_000,
+    };
+    assert!(limited.blocks_move(0, Some(2_379_000), false));
+    assert!(!limited.blocks_move(0, Some(2_379_000), true));
+}
+
+#[test]
+fn is_safety_reduction_distinguishes_normal_idle_and_safety_moves() {
+    // Normal upward / steady moves: never safety reductions.
+    assert!(!is_safety_reduction(0, 3, 3));
+    assert!(!is_safety_reduction(1, 3, 3));
+    assert!(!is_safety_reduction(3, 3, 0));
+    // Idle drop when already at or below safety_ceiling: not a safety reduction.
+    assert!(!is_safety_reduction(3, 0, 3));
+    assert!(!is_safety_reduction(2, 0, 2));
+    assert!(!is_safety_reduction(1, 0, 2));
+    // Power-cap step-down when safety_ceiling < from: safety reduction.
+    assert!(is_safety_reduction(3, 2, 2));
+    assert!(is_safety_reduction(2, 1, 1));
+    assert!(is_safety_reduction(1, 0, 0));
+    // Thermal ceiling engaged at floor_rung (0 on LADDER_07, 16 on card 09): safety reduction.
+    assert!(is_safety_reduction(3, 0, 0));
+    assert!(is_safety_reduction(46, 16, 16));
+    assert!(!is_safety_reduction(16, 0, 16));
+}
+
+#[test]
+fn emergency_budget_counts_escalates_at_three_and_clears() {
+    let mut budget = EmergencyBudget::NEW;
+    assert_eq!(budget.failures(), 0);
+    assert_eq!(MAX_EMERGENCY_FAILURES, 3);
+    assert!(!budget.record_failure());
+    assert_eq!(budget.failures(), 1);
+    assert!(!budget.record_failure());
+    assert_eq!(budget.failures(), 2);
+    assert!(budget.record_failure());
+    assert_eq!(budget.failures(), 3);
+    assert!(budget.record_failure());
+    assert_eq!(budget.failures(), 4);
+    budget.clear();
+    assert_eq!(budget.failures(), 0);
+    assert!(!budget.record_failure());
+    assert_eq!(budget.failures(), 1);
+}
+
+#[test]
+fn hold_end_faults_only_clears_on_teardown_or_verified_floor_descent() {
+    // Teardown never latches a safety fault, even without verified descent.
+    assert!(!hold_end_faults(true, false, None, 0));
+    assert!(!hold_end_faults(true, false, Some(49), 16));
+    assert!(!hold_end_faults(true, true, Some(49), 16));
+
+    // Non-teardown with unconfirmed / tripped final rung always faults.
+    assert!(hold_end_faults(false, false, None, 0));
+    assert!(hold_end_faults(false, true, None, 0));
+    assert!(hold_end_faults(false, false, Some(0), 0));
+    assert!(hold_end_faults(false, false, Some(16), 16));
+
+    // Non-teardown ending above floor_rung faults even if the walk down was verified there.
+    assert!(hold_end_faults(false, true, Some(3), 0));
+    assert!(hold_end_faults(false, true, Some(17), 16));
+
+    // Non-teardown ending verified at or below floor_rung does not fault.
+    assert!(!hold_end_faults(false, true, Some(0), 0));
+    assert!(!hold_end_faults(false, true, Some(0), 16));
+    assert!(!hold_end_faults(false, true, Some(16), 16));
+}

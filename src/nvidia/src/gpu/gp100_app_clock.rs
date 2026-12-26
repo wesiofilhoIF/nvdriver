@@ -315,6 +315,62 @@ impl Blocked {
     pub fn blocks(self, to: usize, limit: Option<u32>) -> bool {
         self.holds(limit) && self.rung == to
     }
+
+    /// A move to `to` under `limit` is blocked unless it is an emergency safety reduction.
+    pub fn blocks_move(self, to: usize, limit: Option<u32>, emergency: bool) -> bool {
+        !emergency && self.blocks(to, limit)
+    }
+}
+
+/// Whether ending the clock hold must latch `safety_fault` (refusing new compute starts):
+/// true for any non-teardown hold end unless the card is verified at or below `floor_rung`.
+pub const fn hold_end_faults(
+    teardown: bool,
+    verified_down: bool,
+    final_rung: Option<usize>,
+    floor_rung: usize,
+) -> bool {
+    if teardown {
+        return false;
+    }
+    match final_rung {
+        Some(rung) => !(verified_down && rung <= floor_rung),
+        None => true,
+    }
+}
+
+/// Consecutive failed attempts to apply an emergency thermal or power-cap clock reduction
+/// before escalating to a safety fault.
+pub const MAX_EMERGENCY_FAILURES: u8 = 3;
+
+/// Whether moving from `from` to `to` is an emergency safety reduction below `safety_ceiling`.
+pub const fn is_safety_reduction(from: usize, to: usize, safety_ceiling: usize) -> bool {
+    to < from && from > safety_ceiling
+}
+
+/// Consecutive failed attempts to apply an emergency thermal or power-cap clock reduction.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct EmergencyBudget {
+    failures: u8,
+}
+
+impl EmergencyBudget {
+    pub const NEW: Self = Self { failures: 0 };
+
+    /// Records one failed emergency reduction attempt; returns `true` once
+    /// `MAX_EMERGENCY_FAILURES` consecutive failures have been reached.
+    pub fn record_failure(&mut self) -> bool {
+        self.failures = self.failures.saturating_add(1);
+        self.failures >= MAX_EMERGENCY_FAILURES
+    }
+
+    pub fn clear(&mut self) {
+        self.failures = 0;
+    }
+
+    pub const fn failures(self) -> u8 {
+        self.failures
+    }
 }
 
 /// Failed moves up in one hold (each with a way back that arrived) after which the limit

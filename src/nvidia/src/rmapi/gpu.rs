@@ -3157,6 +3157,10 @@ pub struct GpuFacts {
     /// Live VBIOS revision from PROM BIT `'B'` (`BIOSDATA`) token (e.g. `0x8800_8000` + `0x01`).
     pub bios_version: u32,
     pub bios_oem_version: u8,
+    /// GP100: true when an unrecoverable emergency thermal or power-cap reduction could not be
+    /// applied and the clock plan ended with a safety fault; new compute allocations on this
+    /// GPU are refused until reload/reboot.
+    pub gp100_safety_fault: bool,
     /// Activation has tried the PROM read of `bios_version` (whatever its result). Until then
     /// the two fields above hold the registration seed, not this board's values.
     pub bios_version_read: bool,
@@ -3609,6 +3613,7 @@ impl GpuFacts {
             gp100_inforom: None,
             gp100_plan: false,
             gp100_plan_held: false,
+            gp100_safety_fault: false,
             gp100_app_clock: crate::gpu::gp100_app_clock::AppClock::DEFAULT,
             gp100_client_starts: 0,
             gp100_util: crate::gpu::gp100_util::Ring::NEW,

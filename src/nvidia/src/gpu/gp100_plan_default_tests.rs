@@ -455,4 +455,52 @@ fn refused_plan_top_with_the_explicit_four() {
     assert!(kernel.contains("if plan.is_none() && self.perf != Some(Perf::Off) {"));
     assert!(kernel.contains("reason: ladder::Reason::NoPlan,"));
     assert_eq!(gp100_ladder::Reason::NoPlan as u32, 12);
+    assert!(kernel.contains("plan_default::check_power_cap("));
+}
+
+#[test]
+fn auto_plan_requires_power_cap_with_board_power_source() {
+    let bytes = image();
+    assert_eq!(check_power_cap(1, 1, 0), Ok(()));
+    for pmgr in [1, 3, 5, 7] {
+        assert_eq!(check_power_cap(1, 0, pmgr), Ok(()), "pmgr {pmgr}");
+    }
+    assert_eq!(check_power_cap(1, 1, 1), Ok(()));
+
+    let refused = [
+        (0, 0, 0, 0x00_0000),
+        (0, 1, 0, 0x00_0100),
+        (0, 0, 1, 0x01_0000),
+        (1, 0, 0, 0x00_0001),
+        (1, 2, 0, 0x00_0201),
+        (1, 0, 2, 0x02_0001),
+        // Invalid or non-reading gp100_pmgr modes must be refused.
+        (1, 0, 9, 0x09_0001),
+        (1, 0, 13, 0x0d_0001),
+        (1, 0, 29, 0x1d_0001),
+        (2, 1, 1, 0x01_0102),
+        // Values >= 256 saturate to 0xff instead of wrapping/aliasing to 1.
+        (257, 1, 0, 0x00_01ff),
+        (1, 257, 0, 0x00_ff01),
+        (1, 0, 257, 0xff_0001),
+    ];
+    for (pwr_cap, pmu_i2c, pmgr, detail) in refused {
+        let err = Refusal::new(Why::PowerCapOff, detail);
+        assert_eq!(check_power_cap(pwr_cap, pmu_i2c, pmgr), Err(err));
+        let choice = choose(ALL_AUTO, || {
+            check_card_with_ladder(CARD_0A, P100_16GB, 0, 0)?;
+            check_power_cap(pwr_cap, pmu_i2c, pmgr)?;
+            check_image(Ok(bytes.as_slice()))
+        });
+        assert_eq!(choice, Choice::Boot(err));
+        assert_eq!(choice.settings(), Settings::OFF);
+        assert_eq!(choice.note(), 0x100 + Why::PowerCapOff as u32);
+    }
+
+    let ok_choice = choose(ALL_AUTO, || {
+        check_card_with_ladder(CARD_0A, P100_16GB, 0, 0)?;
+        check_power_cap(1, 1, 0)?;
+        check_image(Ok(bytes.as_slice()))
+    });
+    assert_eq!(ok_choice, Choice::Plan);
 }

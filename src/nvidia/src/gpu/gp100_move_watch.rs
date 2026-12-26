@@ -239,6 +239,8 @@ pub struct LimitLeg {
     pub limit: Option<u32>,
     /// The change was the idle drop's (`failed_down`).
     pub idle: bool,
+    /// The change is an emergency thermal or power-cap safety reduction (`is_safety_reduction`).
+    pub emergency: bool,
 }
 
 impl LimitLeg {

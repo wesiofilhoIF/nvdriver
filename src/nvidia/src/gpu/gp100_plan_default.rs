@@ -106,6 +106,9 @@ pub enum Why {
     LadderOff = 8,
     /// `gp100_pmu_ladder` is a value this code refuses (detail: the value as given).
     LadderValue = 9,
+    /// Automatic full-speed plan requires `gp100_pwr_cap=1` with a board power source
+    /// (`gp100_pmu_i2c=1` or a power-reading `gp100_pmgr` mode).
+    PowerCapOff = 10,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -213,6 +216,21 @@ pub fn check_image(file: Result<&[u8], i32>) -> Result<(), Refusal> {
     Image::parse(bytes)
         .map(|_| ())
         .map_err(|error| Refusal::new(Why::Image, error.code()))
+}
+
+/// Automatic full-speed plan requires `gp100_pwr_cap=1` with a board power source
+/// (`gp100_pmu_i2c=1` or a power-reading `gp100_pmgr` mode).
+pub fn check_power_cap(pwr_cap: u32, pmu_i2c: u32, pmgr: u32) -> Result<(), Refusal> {
+    let pmgr_reads = super::gp100_pmgr::options(pmgr)
+        .ok()
+        .flatten()
+        .is_some_and(super::gp100_pmgr::Options::reads);
+    if pwr_cap == 1 && (pmu_i2c == 1 || pmgr_reads) {
+        Ok(())
+    } else {
+        let detail = pwr_cap.min(0xff) | (pmu_i2c.min(0xff) << 8) | (pmgr.min(0xff) << 16);
+        Err(Refusal::new(Why::PowerCapOff, detail))
+    }
 }
 
 #[cfg(test)]

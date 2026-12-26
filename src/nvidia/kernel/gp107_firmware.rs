@@ -2309,6 +2309,10 @@ impl Gp100Hold<'_, '_> {
         !self.aperture_lost && self.rtos.holding()
     }
 
+    pub(crate) fn safety_fault(&self) -> bool {
+        self.aperture_lost || self.rtos.safety_fault()
+    }
+
     /// The clocks of the rung held (kHz of the doubled clocks, GPC2, XBAR2, LTC2, SYS2; None:
     /// not holding, or the PRAMIN window was lost and the state is not known).
     pub(crate) fn held_clocks(&self) -> Option<[u32; 4]> {
@@ -2397,8 +2401,20 @@ impl Gp100Hold<'_, '_> {
         };
         self.rtos.hold_tick(&mut aperture);
         if let Err(error) = aperture.close() {
-            unsafe { nv_rs_bringup_note(pci, 0x4c47_01bc, error as u32) };
+            self.handle_aperture_close_error(&mut guard, error);
+        }
+    }
+
+    fn handle_aperture_close_error(&mut self, guard: &mut LockedGpuRegisters, error: i32) {
+        let pci = self.lease.pci_token();
+        unsafe { nv_rs_bringup_note(pci, 0x4c47_01bc, error as u32) };
+        if !self.aperture_lost {
             self.aperture_lost = true;
+            if error == -19 {
+                self.rtos.abort_hold_no_io();
+            } else {
+                self.rtos.abort_hold_with_io(guard);
+            }
         }
     }
 }
@@ -2474,8 +2490,12 @@ impl Gp100Hold<'_, '_> {
             self.rtos.i2c_power(&mut aperture)
         };
         if let Err(error) = aperture.close() {
-            unsafe { nv_rs_bringup_note(pci, 0x4c47_01bc, error as u32) };
-            self.aperture_lost = true;
+            self.handle_aperture_close_error(&mut guard, error);
+            return (None, None);
+        }
+        let _ = self.rtos.check(&mut guard, 16);
+        if self.rtos.tripped() {
+            self.rtos.end_tripped(&mut guard);
             return (None, None);
         }
         power

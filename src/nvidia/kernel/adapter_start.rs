@@ -2857,6 +2857,7 @@ fn park_legacy_runtime(
             nv_rs_bringup_note(pci, NOTE_PARK_LOCK_MODE, u32::from(block));
         }
         let mut stats = Stats::new(crate::ga10x_gsp::now_ns());
+        let mut safety_fault_published = false;
         // GP100 idle clocks (`gp100_pmu_idle_s`): wake every 100 ms while the plan holds, to
         // look for work (park event 6 between the once-a-second wakes).
         let mut park_ms = 0;
@@ -2882,6 +2883,11 @@ fn park_legacy_runtime(
                             hold.set_client_starts(crate::rmapi_node::gp100_client_starts(pci));
                             if hold.poll(crate::rmapi_node::gp100_clock_limit(pci)) {
                                 crate::rmapi_node::gp100_plan_state(pci, true, hold.held_clocks());
+                            }
+                            if hold.safety_fault() && !safety_fault_published {
+                                // SAFETY: `taken` holds the RM API node lock and `pci` is live.
+                                crate::rmapi_node::gp100_set_safety_fault(pci, true);
+                                safety_fault_published = true;
                             }
                             park_node_unlock(taken, &mut stats);
                         }
@@ -2910,6 +2916,15 @@ fn park_legacy_runtime(
                         // holds, under the node mutex (it also guards the PRAMIN window).
                         let cap_mw = crate::rmapi_node::gp100_power_cap(pci);
                         let pmgr_mw = hold.as_deref_mut().and_then(|hold| hold.power(cap_mw));
+                        if let Some(hold) = hold.as_deref()
+                            && !safety_fault_published
+                            && hold.safety_fault()
+                        {
+                            crate::rmapi_node::gp100_plan_state(pci, true, hold.held_clocks());
+                            // SAFETY: `taken_lock` holds the RM API node lock and `pci` is live.
+                            crate::rmapi_node::gp100_set_safety_fault(pci, true);
+                            safety_fault_published = true;
+                        }
                         let power_mw = pmgr_mw.or(power_mw);
                         // utilization.gpu and utilization.memory from the PMU idle counters
                         // (`gp100_util`).
@@ -2988,14 +3003,21 @@ fn park_legacy_runtime(
             // once a second), under the node mutex that also guards the PRAMIN window. The
             // facts then show the rung held (graphics clock; N/A once the hold ended).
             if let Some(hold) = hold.as_deref_mut() {
-                if hold.holding() {
+                if hold.holding() || (hold.safety_fault() && !safety_fault_published) {
                     if taken.is_none() {
                         taken = park_node_lock(block, &mut stats);
                     }
                     if taken.is_some() {
-                        hold.set_client_starts(crate::rmapi_node::gp100_client_starts(pci));
-                        hold.tick(crate::rmapi_node::gp100_clock_limit(pci));
+                        if hold.holding() {
+                            hold.set_client_starts(crate::rmapi_node::gp100_client_starts(pci));
+                            hold.tick(crate::rmapi_node::gp100_clock_limit(pci));
+                        }
                         crate::rmapi_node::gp100_plan_state(pci, true, hold.held_clocks());
+                        if hold.safety_fault() && !safety_fault_published {
+                            // SAFETY: `taken` holds the RM API node lock and `pci` is live.
+                            crate::rmapi_node::gp100_set_safety_fault(pci, true);
+                            safety_fault_published = true;
+                        }
                     }
                 }
             }
@@ -3066,6 +3088,16 @@ fn serve_gp107_runtime(
         let held = hold.as_deref().filter(|hold| hold.holding()).map(|hold| hold.held_clocks());
         if let Some(clocks) = held {
             crate::rmapi_node::gp100_plan_state(pci, true, clocks);
+        }
+        if hold
+            .as_deref()
+            .is_some_and(crate::gp107_firmware::Gp100Hold::safety_fault)
+        {
+            // SAFETY: `_api` holds the RM API lock (`nv_rs_rm_api_lock` -> `nv_rs_rmapi_node_lock`),
+            // and `pci` is live before the first client can submit `RM_ALLOC`.
+            nv_rs_rmapi_node_lock();
+            crate::rmapi_node::gp100_set_safety_fault(pci, true);
+            nv_rs_rmapi_node_unlock();
         }
         // GP100 board power (`gp100_pwr_sensor`): parameter, board, PMU plan and VBIOS layout
         // checks here (PROM reads only); the I2C port is first touched in the park loop.
