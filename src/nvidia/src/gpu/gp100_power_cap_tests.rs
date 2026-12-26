@@ -26,11 +26,13 @@ fn run(governor: &mut Governor, seconds: u32, input: Input) -> Vec<Decision> {
 }
 
 #[test]
-fn the_cap_is_active_only_below_the_default() {
+fn the_cap_enforces_and_clamps_to_the_default() {
     assert_eq!(active_cap(150_000, 250_000), Some(150_000));
-    assert_eq!(active_cap(250_000, 250_000), None);
-    assert_eq!(active_cap(260_000, 250_000), None);
+    assert_eq!(active_cap(250_000, 250_000), Some(250_000));
+    assert_eq!(active_cap(260_000, 250_000), Some(250_000));
     assert_eq!(active_cap(0, 250_000), None);
+    assert_eq!(active_cap(150_000, 0), None);
+    assert_eq!(active_cap(0, 0), None);
 }
 
 #[test]
@@ -254,7 +256,7 @@ fn the_floor_warning_resets_after_leaving_the_floor() {
 }
 
 #[test]
-fn a_lost_reading_holds_never_raises_and_warns_once() {
+fn a_lost_reading_drops_to_floor_and_warns_once() {
     let mut governor = Governor::NEW;
     run(&mut governor, 5, input(160_000, TOP));
     let lost = Input {
@@ -265,14 +267,234 @@ fn a_lost_reading_holds_never_raises_and_warns_once() {
     assert_eq!(
         decisions,
         [Decision::Lost {
-            ceiling: Some(TOP - 1)
+            ceiling: Some(FLOOR)
         }]
     );
-    assert_eq!(governor.ceiling(), Some(TOP - 1));
-    // Back: the window starts again, and a second loss warns again.
-    assert!(run(&mut governor, 4, input(140_000, TOP - 1)).is_empty());
+    assert_eq!(governor.ceiling(), Some(FLOOR));
+    assert_eq!(governor.apply(TOP), FLOOR);
+    // Four valid readings do not complete a full window, so the loss latch remains armed.
+    assert!(run(&mut governor, 4, input(140_000, FLOOR)).is_empty());
+    assert!(run(&mut governor, LOST_S, lost).is_empty());
+    // Back for a full WINDOW: resets lost_s and lost_warned, so a second loss warns again.
+    assert!(run(&mut governor, WINDOW as u32, input(140_000, FLOOR)).is_empty());
     let decisions = run(&mut governor, LOST_S, lost);
-    assert_eq!(decisions.len(), 1);
+    assert_eq!(
+        decisions,
+        [Decision::Lost {
+            ceiling: Some(FLOOR)
+        }]
+    );
+}
+
+#[test]
+fn lost_reading_from_unconstrained_drops_to_floor_and_recovers_safely() {
+    let mut governor = Governor::NEW;
+    // Before LOST_S missing ticks, the ceiling is not dropped.
+    let lost = Input {
+        reading_mw: None,
+        ..input(0, TOP)
+    };
+    assert!(run(&mut governor, LOST_S - 1, lost).is_empty());
+    assert_eq!(governor.ceiling(), None);
+    // On the LOST_S tick, the ceiling drops to FLOOR and stays there while readings are missing.
+    assert_eq!(
+        governor.tick(lost),
+        Decision::Lost {
+            ceiling: Some(FLOOR)
+        }
+    );
+    assert_eq!(governor.ceiling(), Some(FLOOR));
+    assert_eq!(governor.apply(TOP), FLOOR);
+    assert!(run(&mut governor, 30, lost).is_empty());
+    assert_eq!(governor.ceiling(), Some(FLOOR));
+    // Valid readings inside UP_MARGIN_MW stay at FLOOR.
+    assert!(run(&mut governor, 60, input(145_000, FLOOR)).is_empty());
+    assert_eq!(governor.ceiling(), Some(FLOOR));
+    // After 60 ticks at FLOOR, the 5-sample window is already full, so UP_HOLD_S - 1 ticks
+    // stay None and tick UP_HOLD_S emits Decision::Up.
+    assert!(run(&mut governor, UP_HOLD_S - 1, input(100_000, FLOOR)).is_empty());
+    assert_eq!(
+        governor.tick(input(100_000, FLOOR)),
+        Decision::Up {
+            from: FLOOR,
+            to: FLOOR + 1,
+            mean_mw: 100_000
+        }
+    );
+    assert_eq!(governor.ceiling(), Some(FLOOR + 1));
+}
+
+#[test]
+fn intermittent_missing_readings_drop_to_floor() {
+    let lost = Input {
+        reading_mw: None,
+        ..input(0, TOP)
+    };
+    let hot = input(299_000, TOP);
+
+    // Pattern 1: (299 W, None) repeating.
+    let mut governor = Governor::NEW;
+    let mut decisions = Vec::new();
+    for _ in 0..3 {
+        decisions.push(governor.tick(hot));
+        decisions.push(governor.tick(lost));
+    }
+    decisions.retain(|decision| *decision != Decision::None);
+    assert_eq!(
+        decisions,
+        [Decision::Lost {
+            ceiling: Some(FLOOR)
+        }]
+    );
+    assert_eq!(governor.ceiling(), Some(FLOOR));
+
+    // Pattern 2: (299 W x4, None) repeating.
+    let mut governor = Governor::NEW;
+    let mut decisions = Vec::new();
+    for _ in 0..3 {
+        decisions.extend(run(&mut governor, 4, hot));
+        decisions.push(governor.tick(lost));
+    }
+    decisions.retain(|decision| *decision != Decision::None);
+    assert_eq!(
+        decisions,
+        [Decision::Lost {
+            ceiling: Some(FLOOR)
+        }]
+    );
+    assert_eq!(governor.ceiling(), Some(FLOOR));
+
+    // Pattern 3: (299 W, None, None) repeating.
+    let mut governor = Governor::NEW;
+    let mut decisions = Vec::new();
+    for _ in 0..2 {
+        decisions.push(governor.tick(hot));
+        decisions.push(governor.tick(lost));
+        decisions.push(governor.tick(lost));
+    }
+    decisions.retain(|decision| *decision != Decision::None);
+    assert_eq!(
+        decisions,
+        [Decision::Lost {
+            ceiling: Some(FLOOR)
+        }]
+    );
+    assert_eq!(governor.ceiling(), Some(FLOOR));
+}
+
+#[test]
+fn lost_reading_never_raises_ceiling_below_floor() {
+    let mut governor = Governor::NEW;
+    run(&mut governor, WINDOW as u32, input(200_000, FLOOR + 1));
+    assert_eq!(governor.ceiling(), Some(FLOOR));
+    let lost_higher_floor = Input {
+        reading_mw: None,
+        floor: FLOOR + 2,
+        ..input(0, FLOOR)
+    };
+    let decisions = run(&mut governor, LOST_S, lost_higher_floor);
+    assert_eq!(
+        decisions,
+        [Decision::Lost {
+            ceiling: Some(FLOOR)
+        }]
+    );
+    assert_eq!(governor.ceiling(), Some(FLOOR));
+}
+
+#[test]
+fn lost_reading_while_waited_resets_waited_and_drops_to_floor() {
+    let mut governor = Governor::NEW;
+    run(&mut governor, WINDOW as u32, input(160_000, TOP));
+    assert_eq!(governor.ceiling(), Some(TOP - 1));
+    // One full window still at TOP sets `waited = true`.
+    assert!(run(&mut governor, WINDOW as u32, input(160_000, TOP)).is_empty());
+    assert!(governor.waited);
+    let lost = Input {
+        reading_mw: None,
+        ..input(0, TOP)
+    };
+    assert_eq!(
+        run(&mut governor, LOST_S, lost),
+        [Decision::Lost {
+            ceiling: Some(FLOOR)
+        }]
+    );
+    assert!(!governor.waited);
+    assert_eq!(governor.ceiling(), Some(FLOOR));
+}
+
+#[test]
+fn raising_cap_to_default_keeps_default_cap_while_none_releases() {
+    let mut governor = Governor::NEW;
+    let low_cap = active_cap(150_000, 250_000);
+    run(
+        &mut governor,
+        WINDOW as u32,
+        Input {
+            cap_mw: low_cap,
+            ..input(160_000, TOP)
+        },
+    );
+    assert_eq!(governor.ceiling(), Some(TOP - 1));
+
+    // Raising -pl back to the 250 W default keeps the default cap active and steps up safely.
+    let default_cap = active_cap(250_000, 250_000);
+    assert_eq!(default_cap, Some(250_000));
+    let cool_under_default = Input {
+        cap_mw: default_cap,
+        ..input(230_000, TOP - 1)
+    };
+    assert!(run(&mut governor, 4 + UP_HOLD_S - 1, cool_under_default).is_empty());
+    assert_eq!(governor.ceiling(), Some(TOP - 1));
+    assert_eq!(
+        governor.tick(cool_under_default),
+        Decision::Released { mean_mw: 230_000 }
+    );
+    assert_eq!(governor.ceiling(), None);
+
+    // Lower again, then verify cap_mw == None releases immediately.
+    run(
+        &mut governor,
+        WINDOW as u32,
+        Input {
+            cap_mw: low_cap,
+            ..input(160_000, TOP)
+        },
+    );
+    assert_eq!(governor.ceiling(), Some(TOP - 1));
+    assert_eq!(
+        governor.tick(Input {
+            cap_mw: None,
+            ..input(230_000, TOP - 1)
+        }),
+        Decision::Released { mean_mw: 0 }
+    );
+    assert_eq!(governor.ceiling(), None);
+}
+
+#[test]
+fn u32_max_cap_does_not_saturate_margin_check() {
+    let mut governor = Governor::NEW;
+    run(
+        &mut governor,
+        WINDOW as u32,
+        Input {
+            cap_mw: Some(u32::MAX - 10_000),
+            ..input(u32::MAX, TOP)
+        },
+    );
+    assert_eq!(governor.ceiling(), Some(TOP - 1));
+    assert!(run(
+        &mut governor,
+        UP_HOLD_BACK_S + 10,
+        Input {
+            cap_mw: Some(u32::MAX),
+            ..input(u32::MAX, TOP - 1)
+        }
+    )
+    .is_empty());
+    assert_eq!(governor.ceiling(), Some(TOP - 1));
 }
 
 #[test]

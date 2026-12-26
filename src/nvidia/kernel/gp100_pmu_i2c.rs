@@ -143,14 +143,15 @@ impl Session {
     }
 
     /// One poll over the active PMU FBQ transport (`io` supplies the surface and registers).
-    /// Returns the board power (mW) when a fresh or retained good reading exists; `None` once
-    /// polling stopped or before the first reading.
+    /// Returns `(telemetry_mw, fresh_mw)`: `telemetry_mw` retains the last good reading across
+    /// transient retries, while `fresh_mw` is `Some` only on a fresh reading from this poll;
+    /// both are `None` once polling stopped or before the first reading.
     #[inline(never)]
     pub(crate) fn poll<S: pmu_fbq::Io>(
         &mut self,
         io: &mut S,
         transport: &mut pmu_fbq::Transport,
-    ) -> Option<u32> {
+    ) -> (Option<u32>, Option<u32>) {
         let outcome = self
             .poller
             .poll(io, transport, &self.layout, PMU_I2C_SPEED_KHZ);
@@ -160,11 +161,11 @@ impl Session {
                     self.noted_reading = true;
                     unsafe { nv_rs_gp100_pmu_i2c_log(self.pci, 6, mw, self.poller.good(), 0) };
                 }
-                Some(mw)
+                (Some(mw), Some(mw))
             }
             P100Poll::Retry => {
                 self.note_failure();
-                self.poller.last_mw()
+                (self.poller.last_mw(), None)
             }
             P100Poll::Stopped(reason) => {
                 self.note_failure();
@@ -177,9 +178,9 @@ impl Session {
                         self.poller.failed(),
                     )
                 };
-                None
+                (None, None)
             }
-            P100Poll::AlreadyStopped => None,
+            P100Poll::AlreadyStopped => (None, None),
         }
     }
 

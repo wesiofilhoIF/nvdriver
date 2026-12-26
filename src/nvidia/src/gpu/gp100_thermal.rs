@@ -19,9 +19,10 @@
 //! value) lower the limit moves' ceiling to the floor rung (`gp100_app_clock::floor_rung`,
 //! the highest rung at or below 797 MHz: 784 MHz on card 0a, 759 MHz on card 09; the idle
 //! drop to rung 0 still goes); it is released once every reading for `RELEASE_MS` was at
-//! least `RELEASE_BELOW_C` under the threshold. A reading that is not a temperature neither
-//! trips nor releases. The move itself is the limit moves' own checked
-//! move (`Rtos::follow_limit`), at the next hold tick that gets the node lock.
+//! least `RELEASE_BELOW_C` under the threshold. A reading that is not a temperature engages
+//! the ceiling at the floor rung (fail-closed) and holds it until valid readings return at least
+//! `RELEASE_BELOW_C` under the threshold for `RELEASE_MS`. The move itself is the limit moves'
+//! own checked move (`Rtos::follow_limit`), at the next hold tick that gets the node lock.
 
 /// The thermal sensor word (BAR0).
 pub const SENSOR: u32 = 0x0002_0400;
@@ -63,7 +64,8 @@ pub enum Decision {
         peak: u32,
         ms: u64,
     },
-    /// A reading that is not a temperature (the first of a run of them).
+    /// A reading that is not a temperature (the first of a run of them): engages the ceiling at
+    /// the floor rung (fail-closed) until valid cool readings return for `RELEASE_MS`.
     Lost,
 }
 
@@ -118,6 +120,11 @@ impl Ceiling {
     pub fn reading(&mut self, celsius: Option<u32>, now_ms: u64) -> Decision {
         let Some(celsius) = celsius else {
             self.hot = 0;
+            if !self.engaged {
+                self.engaged = true;
+                self.engaged_ms = now_ms;
+                self.peak = 0;
+            }
             self.cool_ms = NEVER;
             if self.lost {
                 return Decision::None;
@@ -143,7 +150,7 @@ impl Ceiling {
             return Decision::Engaged { celsius };
         }
         self.peak = self.peak.max(celsius.min(255) as u8);
-        if celsius + RELEASE_BELOW_C > threshold {
+        if celsius.saturating_add(RELEASE_BELOW_C) > threshold {
             self.cool_ms = NEVER;
             return Decision::None;
         }

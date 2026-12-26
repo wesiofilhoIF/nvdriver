@@ -2,16 +2,17 @@
 //! of the application clock limit (module parameter `gp100_pwr_cap`, report 41).
 //!
 //! NVIDIA's own power policies (PMGR class 0x29) halt the PMU firmware under our plan (report 37
-//! addendum B), so the cap is kept by the host: from the board power NVIDIA's firmware measures
-//! (the 1 s PMGR status reading, `gp100_pmgr`), the governor lowers a ceiling over the plan's
-//! rungs one rung at a time, and the application clock limit's own checked moves
-//! (`gp100_app_clock::target_rung`, `Rtos::follow_limit`) take the card there. Nothing here
+//! addendum B), so the cap is kept by the host: from the board power NVIDIA's firmware or I2C
+//! monitors measure (the 1 s reading from `gp100_pmu_i2c` or `gp100_pmgr`), the governor lowers a
+//! ceiling over the plan's rungs one rung at a time, and the application clock limit's own checked
+//! moves (`gp100_app_clock::target_rung`, `Rtos::follow_limit`) take the card there. Nothing here
 //! writes a register or asks for a voltage: the governor only ever lowers the rung the limit
 //! moves aim at, never below the floor rung (`gp100_app_clock::floor_rung`, 797 MHz) and never
 //! above the rung they would hold without it.
 //!
 //! The rules (`Governor::tick`, once a second with the reading):
-//! - active only with a cap below the default (`active_cap`) and a live reading;
+//! - active only with a cap (`active_cap`, up to the board's default, so the 250 W default is
+//!   enforced too) and a live reading;
 //! - the mean of the last `WINDOW` readings, taken with the card settled at one rung (a rung
 //!   change or a move in its watch starts the window again, so the governor acts at most once
 //!   per `WINDOW` seconds after the card arrived);
@@ -23,8 +24,11 @@
 //! - mean below the cap by `UP_MARGIN_MW` for `UP_HOLD_S` seconds with the card at the
 //!   ceiling: one rung up (`UP_HOLD_BACK_S` into the rung the governor last left for being
 //!   over: no hunting between two rungs); up to the rung held without the cap: released;
-//! - the reading lost for `LOST_S` seconds: hold the ceiling (never raise) and warn once;
-//! - the cap cleared or set to the default: the ceiling released at once.
+//! - the reading lost for `LOST_S` seconds (or flapping so no full `WINDOW` completes): lower
+//!   the ceiling to the floor rung (never raise) and warn once; `lost_s` and the warning reset
+//!   only after a full valid `WINDOW` completes;
+//! - the cap cleared (`cap_mw` `None`): the ceiling released at once (raising `-pl` to the
+//!   default keeps the default cap enforced and steps up safely when below it).
 
 /// Readings averaged (1 s apart): a clock move takes about 3 s, so with the window starting
 /// again at every rung change the governor acts at most every 5 s after the card arrived.
@@ -36,16 +40,18 @@ pub const UP_MARGIN_MW: u32 = 10_000;
 pub const UP_HOLD_S: u32 = 20;
 /// The same, into the rung the governor last stepped down from for being over the cap.
 pub const UP_HOLD_BACK_S: u32 = 120;
-/// Seconds without a reading before the governor holds and warns.
+/// Seconds without a reading before the governor lowers the ceiling to the floor and warns.
 pub const LOST_S: u32 = 3;
 
-/// The cap the governor keeps (mW): the limit `nvidia-smi -pl` set when it is below the
-/// board's default (None: no cap, or the default itself or above).
+/// The cap the governor keeps (mW): the limit `nvidia-smi -pl` set, clamped to the board's
+/// default so the factory default is never exceeded (None: `limit_mw` or `default_mw` is 0).
 pub const fn active_cap(limit_mw: u32, default_mw: u32) -> Option<u32> {
-    if limit_mw > 0 && limit_mw < default_mw {
+    if limit_mw == 0 || default_mw == 0 {
+        None
+    } else if limit_mw <= default_mw {
         Some(limit_mw)
     } else {
-        None
+        Some(default_mw)
     }
 }
 
@@ -90,7 +96,8 @@ pub enum Decision {
     Released { mean_mw: u32 },
     /// Over the cap at the floor rung: held there (once per stay).
     Floor { rung: usize, mean_mw: u32 },
-    /// No reading for `LOST_S` seconds: the ceiling is held, never raised (once per loss).
+    /// No reading for `LOST_S` seconds: the ceiling is lowered to the floor, never raised (once
+    /// per loss).
     Lost { ceiling: Option<usize> },
 }
 
@@ -191,17 +198,19 @@ impl Governor {
         }
         let Some(reading) = input.reading_mw else {
             self.restart();
+            self.waited = false;
             self.lost_s = self.lost_s.saturating_add(1);
-            if u32::from(self.lost_s) >= LOST_S && !self.lost_warned {
-                self.lost_warned = true;
-                return Decision::Lost {
-                    ceiling: self.ceiling(),
-                };
+            if u32::from(self.lost_s) >= LOST_S {
+                self.ceiling = self.ceiling.min(compact(input.floor));
+                if !self.lost_warned {
+                    self.lost_warned = true;
+                    return Decision::Lost {
+                        ceiling: self.ceiling(),
+                    };
+                }
             }
             return Decision::None;
         };
-        self.lost_s = 0;
-        self.lost_warned = false;
         // Idle (below the floor: the idle drop) or a move under way: the reading says nothing
         // about the ceiling.
         if !input.settled || input.held < input.floor {
@@ -229,6 +238,8 @@ impl Governor {
         if usize::from(self.count) < WINDOW {
             return Decision::None;
         }
+        self.lost_s = 0;
+        self.lost_warned = false;
         let mean = self.mean();
         let base = if input.held > effective {
             // The card still holds a rung above the ceiling (the move down has not landed).
@@ -269,7 +280,7 @@ impl Governor {
             };
         }
         let bound = self.ceiling != NONE && input.held == effective;
-        if !bound || mean.saturating_add(UP_MARGIN_MW) > cap {
+        if !bound || mean > cap.saturating_sub(UP_MARGIN_MW) {
             self.below_s = 0;
             return Decision::None;
         }

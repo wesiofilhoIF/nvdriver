@@ -80,7 +80,7 @@ fn the_release_needs_30_s_five_degrees_under() {
 }
 
 #[test]
-fn a_lost_reading_neither_trips_nor_releases() {
+fn a_lost_reading_engages_the_floor_and_never_releases() {
     let mut ceiling = Ceiling::new(60);
     assert_eq!(ceiling.threshold(), 60);
     let decisions = run(
@@ -89,12 +89,13 @@ fn a_lost_reading_neither_trips_nor_releases() {
         &[Some(61), Some(62), None, None, Some(62), Some(63)],
     );
     assert_eq!(decisions, [(2_000, Decision::Lost)]);
-    assert!(!ceiling.engaged());
-    assert_eq!(
-        ceiling.reading(Some(60), 6_000),
-        Decision::Engaged { celsius: 60 }
-    );
-    // Engaged: no readings for a minute keeps it engaged.
+    assert!(ceiling.engaged());
+    assert_eq!(ceiling.apply(49, 20), 20);
+    // Hot readings keep it engaged without a second Engaged decision.
+    assert_eq!(ceiling.reading(Some(60), 6_000), Decision::None);
+    assert!(ceiling.engaged());
+    // No readings for a minute keeps it engaged and emits Lost once; valid cool readings
+    // release it after RELEASE_MS.
     let mut readings = std::vec![None; 60];
     readings.extend(std::vec![Some(54); 31]);
     let decisions = run(&mut ceiling, 7_000, &readings);
@@ -104,6 +105,101 @@ fn a_lost_reading_neither_trips_nor_releases() {
         decisions[1].1,
         Decision::Released { celsius: 54, .. }
     ));
+    assert!(!ceiling.engaged());
+    assert_eq!(ceiling.apply(49, 20), 49);
+}
+
+#[test]
+fn lost_reading_alone_engages_floor_and_cool_readings_release() {
+    let mut ceiling = Ceiling::new(0);
+    assert_eq!(ceiling.reading(None, 1_000), Decision::Lost);
+    assert!(ceiling.engaged());
+    assert_eq!(ceiling.apply(49, 20), 20);
+    assert_eq!(ceiling.reading(None, 2_000), Decision::None);
+    assert!(ceiling.engaged());
+    // Valid cool readings (5 C below 82 C) release after RELEASE_MS.
+    let cool = std::vec![Some(77); 31];
+    let decisions = run(&mut ceiling, 3_000, &cool);
+    assert_eq!(
+        decisions,
+        [(
+            33_000,
+            Decision::Released {
+                celsius: 77,
+                peak: 77,
+                ms: 32_000,
+            }
+        )]
+    );
+    assert!(!ceiling.engaged());
+    assert_eq!(ceiling.apply(49, 20), 49);
+}
+
+#[test]
+fn extreme_celsius_u32_max_while_engaged_does_not_release_or_panic() {
+    let mut ceiling = Ceiling::new(0);
+    run(&mut ceiling, 0, &[Some(82); 3]);
+    assert!(ceiling.engaged());
+    // Build 29 s of cool-down first; u32::MAX must reset it and never release or panic.
+    assert!(run(&mut ceiling, 3_000, &[Some(77); 30]).is_empty());
+    assert!(run(&mut ceiling, 33_000, &[Some(u32::MAX); 35]).is_empty());
+    assert!(ceiling.engaged());
+    // A full RELEASE_MS of valid cool readings is now required again.
+    assert!(run(&mut ceiling, 68_000, &[Some(77); 30]).is_empty());
+    assert_eq!(
+        ceiling.reading(Some(77), 98_000),
+        Decision::Released {
+            celsius: 77,
+            peak: 255,
+            ms: 96_000,
+        }
+    );
+    assert!(!ceiling.engaged());
+}
+
+#[test]
+fn lost_interrupts_active_cooldown_and_requires_full_release_ms() {
+    let mut ceiling = Ceiling::new(0);
+    run(&mut ceiling, 0, &[Some(82); 3]);
+    assert!(ceiling.engaged());
+    // 30 cool readings at 1 s intervals = 29 s elapsed since the first cool reading.
+    assert!(run(&mut ceiling, 3_000, &[Some(77); 30]).is_empty());
+    assert_eq!(ceiling.reading(None, 33_000), Decision::Lost);
+    assert!(ceiling.engaged());
+    // Resuming cool readings must restart cool_ms and require a full RELEASE_MS (30 s).
+    assert!(run(&mut ceiling, 34_000, &[Some(77); 30]).is_empty());
+    assert!(ceiling.engaged());
+    assert_eq!(
+        ceiling.reading(Some(77), 64_000),
+        Decision::Released {
+            celsius: 77,
+            peak: 82,
+            ms: 62_000,
+        }
+    );
+    assert!(!ceiling.engaged());
+}
+
+#[test]
+fn lost_while_engaged_from_overheat_preserves_engaged_ms_and_peak() {
+    let mut ceiling = Ceiling::new(0);
+    let decisions = run(&mut ceiling, 0, &[Some(84); 3]);
+    assert_eq!(decisions, [(2_000, Decision::Engaged { celsius: 84 })]);
+    assert_eq!(ceiling.reading(None, 3_000), Decision::Lost);
+    assert!(ceiling.engaged());
+    let decisions = run(&mut ceiling, 4_000, &[Some(77); 31]);
+    assert_eq!(
+        decisions,
+        [(
+            34_000,
+            Decision::Released {
+                celsius: 77,
+                peak: 84,
+                ms: 32_000,
+            }
+        )]
+    );
+    assert!(!ceiling.engaged());
 }
 
 #[test]

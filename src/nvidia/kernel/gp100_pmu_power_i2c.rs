@@ -30,23 +30,26 @@ impl Rtos {
         let _ = self.i2c_poll(aperture, transport);
     }
 
-    /// Board power (mW) from the LS PMU I2C RPC path; None when there is no session, the card is
-    /// not holding, the guard tripped, the transport is gone or polling stopped. A limit move in
-    /// its watch keeps the last reading and sends nothing, as `pmgr_power` does.
+    /// Board power (mW) from the LS PMU I2C RPC path as `(telemetry_mw, cap_mw)`; both are
+    /// `None` when there is no session, the card is not holding, the guard tripped, the
+    /// transport is gone or polling stopped. On a transient retry, `telemetry_mw` keeps the last
+    /// reading while `cap_mw` is `None` so the power cap governor sees the missing sample. A
+    /// limit move in its watch keeps the last reading and sends nothing, as `pmgr_power` does.
     #[inline(never)]
-    pub(crate) fn i2c_power(&mut self, aperture: &mut Aperture<'_>) -> Option<u32> {
+    pub(crate) fn i2c_power(&mut self, aperture: &mut Aperture<'_>) -> (Option<u32>, Option<u32>) {
         if !self.holding || self.i2c.is_null() || self.tripped() {
-            return None;
+            return (None, None);
         }
         if self.watching() {
-            return self.i2c_reading();
+            let mw = self.i2c_reading();
+            return (mw, mw);
         }
         if self.transport.is_null() {
-            return None;
+            return (None, None);
         }
         let transport = unsafe { &mut *self.transport };
         if !transport.is_ready() || transport.has_failed() {
-            return None;
+            return (None, None);
         }
         self.i2c_poll(aperture, transport)
     }
@@ -65,9 +68,9 @@ impl Rtos {
         &mut self,
         aperture: &mut Aperture<'_>,
         transport: &mut pmu_fbq::Transport,
-    ) -> Option<u32> {
+    ) -> (Option<u32>, Option<u32>) {
         if self.i2c.is_null() {
-            return None;
+            return (None, None);
         }
         let latch = self.latch();
         let mut io = FbqIo {
@@ -82,10 +85,10 @@ impl Rtos {
         let reading = unsafe { (&mut *self.i2c).poll(&mut io, transport) };
         if let Some((breach, now)) = io.tripped {
             let _ = self.trip(io.aperture.guard, 14, breach, &now);
-            return None;
+            return (None, None);
         }
         if self.check(io.aperture.guard, 14).is_err() {
-            return None;
+            return (None, None);
         }
         reading
     }

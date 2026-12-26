@@ -2311,19 +2311,39 @@ impl Gp100Hold<'_, '_> {
     /// One tick (`Rtos::hold_tick`) under the register lock and the PRAMIN window, with the
     /// application clock limit in force (kHz of the doubled GPC clock; None: none), which the
     /// tick follows (`Rtos::follow_limit`).
+    ///
+    /// If `lock_register_io` fails (e.g., `-ENODEV` on device removal/lease revocation), there
+    /// is no `LockedGpuRegisters` guard so `hold_tick` cannot touch GPU registers; on `-ENODEV`,
+    /// the hold ends cleanly without register I/O (`Rtos::abort_hold_no_io`). If
+    /// `Aperture::open` fails, `check` / `end_tripped` still runs under the register lock so
+    /// any latched guard (`TRIPPED`, `LOST`, or `HALTED`) retires, resets the PMU, restores
+    /// rails (best-effort), and ends the hold cleanly (and `-ENODEV` ends it without I/O).
     pub(crate) fn tick(&mut self, clock_limit: Option<u32>) {
         if !self.holding() {
             return;
         }
         self.rtos.set_clock_limit(clock_limit);
         let pci = self.lease.pci_token();
-        let Ok(mut guard) = (unsafe { self.lease.lock_register_io() }) else {
-            return;
+        // SAFETY: `tick` runs in sleepable context under the node mutex (no spinlock or RCU
+        // read-side section held, consistent lock order), and `guard` drops on this task.
+        let mut guard = match unsafe { self.lease.lock_register_io() } {
+            Ok(guard) => guard,
+            Err(error) => {
+                if error == -19 {
+                    self.rtos.abort_hold_no_io();
+                }
+                return;
+            }
         };
         let mut aperture = match Aperture::open(&mut guard) {
             Ok(aperture) => aperture,
             Err(error) => {
                 unsafe { nv_rs_bringup_note(pci, 0x4c47_01c9, error as u32) };
+                if self.rtos.check(&mut guard, 16).is_err() && self.rtos.tripped() {
+                    self.rtos.end_tripped(&mut guard);
+                } else if error == -19 {
+                    self.rtos.abort_hold_no_io();
+                }
                 return;
             }
         };
@@ -2336,17 +2356,19 @@ impl Gp100Hold<'_, '_> {
 }
 
 impl Gp100Hold<'_, '_> {
-    /// Board power (mW) from NVIDIA's firmware (`gp100_pmgr`: one status GET under the register
-    /// lock and the PRAMIN window, `Rtos::pmgr_power`); None when not holding, PMGR is not
-    /// loaded, or the reading is outside 0..=300 W.
-    /// With `gp100_pwr_cap`, the reading then goes to the power cap governor with `cap_mw`
-    /// (`Rtos::cap_tick`; the limit `nvidia-smi -pl` set, None at the default).
+    /// Board power (mW) from NVIDIA's firmware (`gp100_pmgr`: `Rtos::pmgr_power`) or the
+    /// PMU I2C monitors (`gp100_pmu_i2c`: `Rtos::i2c_power`), under the register lock and the
+    /// PRAMIN window; None when not holding, neither source is active, or the reading is out of
+    /// range.
+    /// With `gp100_pwr_cap`, the fresh reading then goes to the power cap governor with `cap_mw`
+    /// (`Rtos::cap_tick`; `gp100_power_cap::active_cap` of `nvidia-smi -pl`, clamped to the
+    /// board's default so the 250 W default is enforced too, None when limit or default is 0).
     pub(crate) fn power(&mut self, cap_mw: Option<u32>) -> Option<u32> {
-        let power = self.board_power();
+        let (telemetry, for_cap) = self.board_power();
         if self.holding() {
-            self.rtos.cap_tick(cap_mw, power);
+            self.rtos.cap_tick(cap_mw, for_cap);
         }
-        power
+        telemetry
     }
 
     /// The thermal ceiling's reading (`Rtos::thermal_tick`), once a second; reads the sensor
@@ -2380,29 +2402,33 @@ impl Gp100Hold<'_, '_> {
         self.rtos.util_tick(&mut guard)
     }
 
-    fn board_power(&mut self) -> Option<u32> {
+    fn board_power(&mut self) -> (Option<u32>, Option<u32>) {
         if !self.holding() {
-            return None;
+            return (None, None);
         }
         let pci = self.lease.pci_token();
-        let mut guard = unsafe { self.lease.lock_register_io() }.ok()?;
+        // SAFETY: called from `power` in sleepable context under the node mutex (no spinlock
+        // or RCU read-side section held, consistent lock order), and `guard` drops on this task.
+        let Some(mut guard) = unsafe { self.lease.lock_register_io() }.ok() else {
+            return (None, None);
+        };
         let mut aperture = match Aperture::open(&mut guard) {
             Ok(aperture) => aperture,
             Err(error) => {
                 unsafe { nv_rs_bringup_note(pci, 0x4c47_01c9, error as u32) };
-                return None;
+                return (None, None);
             }
         };
         let pmgr = self.rtos.pmgr_power(&mut aperture);
-        let power = if pmgr.is_some() {
-            pmgr
+        let power = if let Some(mw) = pmgr {
+            (Some(mw), Some(mw))
         } else {
             self.rtos.i2c_power(&mut aperture)
         };
         if let Err(error) = aperture.close() {
             unsafe { nv_rs_bringup_note(pci, 0x4c47_01bc, error as u32) };
             self.aperture_lost = true;
-            return None;
+            return (None, None);
         }
         power
     }

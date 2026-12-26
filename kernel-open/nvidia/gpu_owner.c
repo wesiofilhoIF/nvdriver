@@ -324,7 +324,7 @@ unsigned int nv_rs_gp100_pmu_i2c(void) { return gp100_pmu_i2c; }
 
 static unsigned int gp100_pwr_cap;
 module_param(gp100_pwr_cap, uint, 0400);
-MODULE_PARM_DESC(gp100_pwr_cap, "Tesla P100 with the card's built-in clock plan and gp100_pmgr's power reading only: 1 = keep the power limit nvidia-smi -pl sets (when below the 250 W default) on the host, through the application clock limit's own checked moves: the mean of the last 5 one-second readings above the limit lowers the highest clock point one point at a time (at most once per 5 s after the card arrived), never below 797 MHz (held there with one warning if the limit cannot be met) and never above the point -ac or the plan allows; 10 W below the limit for 20 s (120 s back into the point last left for being over) raises it one point; no reading for 3 s holds the point (never raised, one warning); -pl back to 250 W releases it. No register, voltage or power limit is written for it. 0 = the limit is stored and reported only (default: 0)");
+MODULE_PARM_DESC(gp100_pwr_cap, "Tesla P100 with the card's built-in clock plan and a board power reading (gp100_pmu_i2c=1 or gp100_pmgr=1): 1 = keep the power limit nvidia-smi -pl sets (clamped to the 250 W default, so the 250 W default is enforced too) on the host, through the application clock limit's own checked moves: the mean of the last 5 one-second readings above the limit lowers the highest clock point one point at a time (at most once per 5 s after the card arrived), never below 797 MHz (held there with one warning if the limit cannot be met) and never above the point -ac or the plan allows; 10 W below the limit for 20 s (120 s back into the point last left for being over) raises it one point; no reading for 3 s (including intermittent readings that fail to complete a 5 s window) clamps the highest point to the floor (797 MHz, never raised, one warning); raising -pl back to 250 W keeps the 250 W cap enforced and steps up safely when below it (only clearing the limit releases at once). No register, voltage or power limit is written for it. 0 = the limit is stored and reported only (default: 0)");
 unsigned int nv_rs_gp100_pwr_cap(void) { return gp100_pwr_cap; }
 
 static unsigned int gp100_util;
@@ -334,7 +334,7 @@ unsigned int nv_rs_gp100_util(void) { return gp100_util; }
 
 static unsigned int gp100_thermal_c;
 module_param(gp100_thermal_c, uint, 0400);
-MODULE_PARM_DESC(gp100_thermal_c, "Tesla P100 with the card's built-in clock plan held: the host's thermal ceiling is always on: 3 one-second readings in a row of the GPU temperature (the sensor nvidia-smi shows) at or above the threshold move the card to the lowest clock limit point (the highest point at or below 797 MHz: 784 MHz on the card at 0a, 759 MHz at 09; idle may still drop it lower) through the application clock limit's checked move, released after 30 s with every reading 5 C or more under the threshold. The threshold is NVIDIA's GPU Slowdown Temp for the P100, 82 C; this parameter can only lower it, for a test: 50..82 = that value in C, anything else = 82 (default: 0, i.e. 82)");
+MODULE_PARM_DESC(gp100_thermal_c, "Tesla P100 with the card's built-in clock plan held: the host's thermal ceiling is always on: 3 one-second readings in a row of the GPU temperature (the sensor nvidia-smi shows) at or above the threshold move the card to the lowest clock limit point (the highest point at or below 797 MHz: 784 MHz on the card at 0a, 759 MHz at 09; idle may still drop it lower) through the application clock limit's checked move, released after 30 s with every reading 5 C or more under the threshold; a lost or invalid temperature reading engages the same floor ceiling immediately (fail-closed) until valid readings return 5 C or more under the threshold for 30 s. The threshold is NVIDIA's GPU Slowdown Temp for the P100, 82 C; this parameter can only lower it, for a test: 50..82 = that value in C, anything else = 82 (default: 0, i.e. 82)");
 unsigned int nv_rs_gp100_thermal_c(void) { return gp100_thermal_c; }
 
 static unsigned int gp100_park_lock = 1;
@@ -614,7 +614,7 @@ void nv_rs_gp100_power_limit_log(u32 gpu_id, u32 limit_mw)
 {
     if (gp100_pwr_cap)
         pr_info_ratelimited("nvidia_rs: GP100 gpu 0x%x power limit %u.%03u W stored; with the clock plan "
-                            "and gp100_pmgr's reading the host keeps it through the clock points (gp100_pwr_cap)\n",
+                            "and gp100_pmu_i2c or gp100_pmgr's reading the host keeps it through the clock points (gp100_pwr_cap)\n",
                             gpu_id, limit_mw / 1000, limit_mw % 1000);
     else
         pr_info_ratelimited("nvidia_rs: GP100 gpu 0x%x power limit %u.%03u W stored, not enforced "
@@ -3181,7 +3181,7 @@ void nv_rs_gp100_pmu_i2c_log(struct nv_rs_pci *pci, u32 kind, u32 a, u32 b, u32 
 
 /* GP100 power cap (gp100_pwr_cap, gp100_power_cap.rs). kind: 1 engaged (a = cap mW, b = mean mW,
  * c = MHz now the highest), 3 released (a = cap mW or 0 when cleared, b = mean mW), 4 at the floor
- * (a = cap mW, b = mean mW, c = MHz), 5 reading lost (a = cap mW, c = MHz held at most, 0: none). */
+ * (a = cap mW, b = mean mW, c = MHz), 5 reading lost (a = cap mW, c = floor MHz, 0: none). */
 void nv_rs_gp100_cap_log(struct nv_rs_pci *pci, u32 kind, u32 a, u32 b, u32 c)
 {
     struct device *device = pci ? nv_rs_pci_device(pci) : NULL;
@@ -3198,7 +3198,7 @@ void nv_rs_gp100_cap_log(struct nv_rs_pci *pci, u32 kind, u32 a, u32 b, u32 c)
             dev_info(device, "GP100 power cap: board power %u.%01u W is well below the %u W limit; the clock points are no longer capped\n",
                      b / 1000, (b % 1000) / 100, a / 1000);
         else
-            dev_info(device, "GP100 power cap: the power limit is back at its default; the clock points are no longer capped\n");
+            dev_info(device, "GP100 power cap: the power limit is cleared; the clock points are no longer capped\n");
         break;
     case 4:
         dev_warn(device, "GP100 power cap: board power %u.%01u W is above the %u W limit at the lowest point the cap uses (%u MHz); the card holds it\n",
@@ -3206,10 +3206,10 @@ void nv_rs_gp100_cap_log(struct nv_rs_pci *pci, u32 kind, u32 a, u32 b, u32 c)
         break;
     case 5:
         if (c)
-            dev_warn(device, "GP100 power cap: no board power reading for 3 s (gp100_pmgr stopped or not answering); the %u W limit is not kept, the highest point stays at %u MHz and is not raised\n",
+            dev_warn(device, "GP100 power cap: no board power reading for 3 s (gp100_pmu_i2c / gp100_pmgr stopped or not answering); the %u W limit cannot be measured, lowering the ceiling to %u MHz (applied while the PMU transport is live) and not raising\n",
                      a / 1000, c);
         else
-            dev_warn(device, "GP100 power cap: no board power reading for 3 s (gp100_pmgr off, stopped or not answering); the %u W limit is not kept\n",
+            dev_warn(device, "GP100 power cap: no board power reading for 3 s (gp100_pmu_i2c / gp100_pmgr off, stopped or not answering); the %u W limit cannot be measured\n",
                      a / 1000);
         break;
     default:
@@ -3264,6 +3264,10 @@ void nv_rs_gp100_limit_log(struct nv_rs_pci *pci, u32 event, u32 a, u32 b, u32 c
     case 10:
         dev_warn(device, "GP100 clock plan: GPU temperature %u C, 5 C or more under the thermal threshold %u C for 30 s; the thermal ceiling is released (it held for %u s)\n",
                  a, b, c);
+        break;
+    case 12:
+        dev_warn(device, "GP100 clock plan: GPU temperature reading lost; lowering the ceiling to %u MHz (applied while the PMU transport is live) until readings return 5 C under the thermal threshold %u C for 30 s\n",
+                 c, b);
         break;
     case 11:
         if (c == U32_MAX)

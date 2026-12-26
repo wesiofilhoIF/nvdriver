@@ -654,11 +654,12 @@ pub(crate) mod note {
     /// the park loop while the plan holds), at every change, 5 values: the kind (1 engaged:
     /// `TRIP_READINGS` = 3 readings in a row at or above the threshold; 2 released: every
     /// reading `RELEASE_BELOW_C` = 5 C or more under it for `RELEASE_MS` = 30 s; 3 a reading
-    /// that is not a temperature, once per run of them, neither trips nor releases), the GPU
-    /// temperature (°C; u32::MAX for 3), the threshold (°C: 82, or `gp100_thermal_c` 50..82),
-    /// the rung held, the rung limit moves now go to at most (the floor rung for 1; u32::MAX:
-    /// no thermal ceiling). For 1 the move down follows at the next hold tick that gets the
-    /// node lock (`LIMIT_MOVE`, `LIMIT_DONE`), for 2 the move back up.
+    /// that is not a temperature, once per run of them, engages the ceiling at the floor rung
+    /// until valid cool readings return for `RELEASE_MS`), the GPU temperature (°C; u32::MAX
+    /// for 3), the threshold (°C: 82, or `gp100_thermal_c` 50..82), the rung held, the rung
+    /// limit moves now go to at most (the floor rung for 1 and 3; u32::MAX: no thermal
+    /// ceiling). For 1 and 3 the move down follows at the next hold tick that gets the node
+    /// lock (`LIMIT_MOVE`, `LIMIT_DONE`), for 2 the move back up.
     pub const THERMAL: u32 = 0x4c47_045d;
     /// The plan's move up to stage 1 taken as held although its clock stayed at the clock of
     /// the rung below (`gp100_held_low::Stage`: that rung is the stage's twin, every request
@@ -1362,6 +1363,7 @@ impl Drop for RtosStorage {
         unsafe {
             // Normally retired by `stop`; a rollback that drops the storage retires it here.
             (*self.0.as_ptr()).retire_guard();
+            (*self.0.as_ptr()).free_watch_buffer();
             let transport = (*self.0.as_ptr()).transport;
             if !transport.is_null() {
                 nv_rs_rom_buffer_free(transport.cast());
@@ -1674,9 +1676,10 @@ impl Rtos {
         Ok(gp100_rtos::noop_mismatch(&before, &after))
     }
 
-    /// One watchdog check. A latched guard fails it (the guard already stopped the PMU and
-    /// restored the PWM, or found the PMU halted). On an in-line trip: stop the PMU, put the
-    /// snapshot back, note, fail.
+    /// One watchdog check. A latched guard fails it (if `TRIPPED`, the guard already stopped
+    /// the PMU and restored the regulators; if `LOST` or `HALTED` without `TRIPPED`, perform
+    /// best-effort retire, PMU reset, and rail restore). On an in-line trip: stop the PMU,
+    /// put the snapshot back, note, fail.
     pub(crate) fn check(&mut self, guard: &mut LockedGpuRegisters, phase: u32) -> Result<(), i32> {
         let latched = self.latched | self.latch().latched();
         if latched != 0 {
@@ -1692,6 +1695,13 @@ impl Rtos {
                     // now (the phase 10 no-op write could put back a value it read before).
                     self.retire_guard();
                     self.restore_rails(guard);
+                } else {
+                    // `state::LOST` or `state::HALTED` without `TRIPPED`: the guard did not
+                    // trip/restore in its callback. Perform best-effort retire, PMU reset, and
+                    // rail restore (writes safely return `-ENODEV` if the device is gone, and
+                    // if still on the bus the PMU is never left running unguarded with elevated
+                    // rails).
+                    self.retire_reset_and_restore(guard);
                 }
             }
             return Err(self.fail(phase, -5));
@@ -1740,6 +1750,18 @@ impl Rtos {
         self.guard
             .take()
             .map_or(0, |guard| guard.retire() & gp100_guard::state::LATCHED)
+    }
+
+    /// Best-effort guard retire, PMU reset, and rail restore when the guard latched without
+    /// `TRIPPED` (`LOST` or `HALTED`). Clears `self.running` only if `reset_pmu` succeeds so a
+    /// subsequent `Rtos::stop` still retries and propagates any `-110` scrub timeout before ACR
+    /// unload.
+    fn retire_reset_and_restore(&mut self, guard: &mut LockedGpuRegisters) {
+        self.retire_guard();
+        if self.running && reset_pmu(guard).is_ok() {
+            self.running = false;
+        }
+        self.restore_rails(guard);
     }
 
     /// Phase 7: the always-on guard, right after the CPU start. A guard that cannot start fails
@@ -4334,7 +4356,7 @@ impl Rtos {
 
     /// `gp100_pwr_cap`: one governor tick (`gp100_power_cap::Governor::tick`) with the power
     /// limit in force (`cap_mw`, `active_cap` of `nvidia-smi -pl`) and this second's reading
-    /// (`pmgr_power`), from `Gp100Hold::power` under the node lock, once a second while the plan
+    /// (`pmgr_power`/`i2c_power`), from `Gp100Hold::power` under the node lock, once a second while the plan
     /// holds. The governor only sets the ceiling `follow_limit` uses on the next tick; every
     /// decision is noted (`POWER_CAP`), engaging, releasing, the floor and a lost reading also
     /// get a kernel line (`nv_rs_gp100_cap_log`).
@@ -4421,7 +4443,10 @@ impl Rtos {
                 let seconds = (ms / 1000).min(u64::from(u32::MAX)) as u32;
                 (2, celsius, u32::MAX, Some((10, celsius, seconds)))
             }
-            gp100_thermal::Decision::Lost => (3, u32::MAX, u32::MAX, None),
+            gp100_thermal::Decision::Lost => {
+                let mhz = plan.rungs.get(floor).map_or(0, |rung| rung.clocks[0] / 2000);
+                (3, u32::MAX, floor as u32, Some((12, 0, mhz)))
+            }
         };
         for value in [kind, shown, threshold, self.rung, ceiling] {
             note(self.pci, note::THERMAL, value);
@@ -4547,7 +4572,7 @@ impl Rtos {
         let idle = self.idle_watch.idle() && !stopped;
         let target = gp100_idle::target_limit(self.clock_limit, idle, plan.rungs[0].clocks[0]);
         // The power cap governor's ceiling too (`gp100_pwr_cap`), never above the others, and
-        // the thermal ceiling (`gp100_thermal`: the floor rung while hot).
+        // the thermal ceiling (`gp100_thermal`: the floor rung while hot or sensor reading lost).
         let lowered = self.governor.apply(self.up_failures.ceiling(ceiling));
         let lowered = self.thermal.apply(lowered, gp100_app_clock::floor_rung(plan.rungs));
         // Not below the floor rung (`LIMIT_FLOOR_KHZ`), except for the idle drop.
@@ -5003,10 +5028,49 @@ impl Rtos {
         }
     }
 
-    /// The guard latched during the hold: the PMU is stopped and the regulators are at the
-    /// boot voltages, so nothing is sent (no way down).
-    fn end_tripped(&mut self, guard: &mut LockedGpuRegisters) {
+    fn free_watch_buffer(&mut self) {
+        if !self.watch_buffer.is_null() {
+            let raw = self.watch_buffer;
+            self.watch_buffer = core::ptr::null_mut();
+            // SAFETY: `raw` was exclusively allocated via `nv_rs_rom_buffer_alloc` in
+            // `follow_limit` (stored by `leg_begin`) and `self.watch_buffer` was cleared above
+            // so it is freed once.
+            unsafe { nv_rs_rom_buffer_free(raw.cast()) };
+        }
+    }
+
+    /// Ends the hold without register I/O when `lock_register_io` or `Aperture::open` fails
+    /// with `-ENODEV` (device removed / lease revoked): retires the guard, frees any watched
+    /// move buffer, shuts down the transport, and notes `HOLD_END(Failure)`.
+    pub(crate) fn abort_hold_no_io(&mut self) {
+        if !self.holding {
+            return;
+        }
         self.holding = false;
+        self.ctrl_on = false;
+        self.retire_guard();
+        self.free_watch_buffer();
+        self.note_samples();
+        let rung = self.rung as usize;
+        if !self.transport.is_null() {
+            // SAFETY: `self.transport` was initialized in `allocate_transport`, remains valid
+            // until `RtosStorage::drop`, and `&mut self` grants exclusive access.
+            unsafe { &mut *self.transport }.shut_down();
+        }
+        note(self.pci, note::HOLD_END, HoldEnd::Failure as u32);
+        note(self.pci, note::HOLD_END, rung as u32);
+        note(self.pci, note::HOLD_END, elapsed_ms(self.hold_ns));
+        note(self.pci, note::HOLD_END, NO_RUNG);
+        note(self.pci, note::HOLD_END, 0);
+    }
+
+    /// The guard latched during the hold (or process context tripped): for `TRIPPED`, the
+    /// guard callback already stopped the PMU and restored both regulators; for `LOST` or
+    /// `HALTED` without `TRIPPED`, `check` already performed best-effort retire, PMU reset, and
+    /// rail restore. Either way, nothing more is sent (no way down).
+    pub(crate) fn end_tripped(&mut self, guard: &mut LockedGpuRegisters) {
+        self.holding = false;
+        self.free_watch_buffer();
         // The regulators are at the hand-over voltages (about stock's first point, where stock
         // itself runs the divider at `HUB_P0`); putting it back is a plain host write.
         self.hub_restore(guard, hub_at::TRIP);
@@ -5186,9 +5250,11 @@ impl Rtos {
         }
     }
 
-    /// A guard trip stopped the PMU: the guard's callback (latched) or a process-context check
-    /// (`trip`, which resets the PMU). Both put the regulators back to the boot voltages.
-    fn tripped(&self) -> bool {
+    /// The guard latched (`TRIPPED`, `HALTED`, or `LOST`) or process context stopped the PMU
+    /// (`!self.running`). `TRIPPED` stopped the PMU and restored both regulators in the
+    /// callback; `LOST` / non-trip `HALTED` and process-context `trip` perform best-effort
+    /// guard retire, PMU reset, and rail restore in `check` / `trip`.
+    pub(crate) fn tripped(&self) -> bool {
         self.latched != 0 || !self.running
     }
 
@@ -5373,6 +5439,8 @@ impl Rtos {
             self.pmgr_halted(guard, bits, 12);
             if bits & gp100_guard::state::TRIPPED != 0 {
                 self.restore_rails(guard);
+            } else {
+                self.retire_reset_and_restore(guard);
             }
         }
         if !self.running {

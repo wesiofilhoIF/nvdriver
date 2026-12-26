@@ -7623,8 +7623,8 @@ pub(crate) unsafe fn gp100_client_starts(pci: *mut core::ffi::c_void) -> u32 {
 }
 
 /// GP100 power cap (`gp100_pwr_cap`): the power limit `nvidia-smi -pl` set for the GPU at
-/// `pci` when it is below the board's default (`gp100_power_cap::active_cap`); None otherwise,
-/// or when the plan is not marked held. The caller holds the RM API node's lock.
+/// `pci`, clamped to the board's default (`gp100_power_cap::active_cap`); None when the limit
+/// or default is 0, or when the plan is not marked held. The caller holds the RM API node's lock.
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn gp100_power_cap(pci: *mut core::ffi::c_void) -> Option<u32> {
     unsafe {
