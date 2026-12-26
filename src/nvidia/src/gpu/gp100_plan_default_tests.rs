@@ -178,11 +178,19 @@ fn ladder_parameter_withholds_recorded_tables() {
     let bytes = image();
     const CARD_02: Option<(u16, u8, u8, u8)> = Some((0, 0x02, 0, 0));
     const CARD_03: Option<(u16, u8, u8, u8)> = Some((0, 0x03, 0, 0));
-    // Recorded tables allowed: both bus 02 (2657 captured in 171316) and bus 03 have a
+    const CARD_07: Option<(u16, u8, u8, u8)> = Some((0, 0x07, 0, 0));
+    // Recorded tables allowed: both bus 02 (2657 captured in 171316), bus 03 and bus 07 have a
     // 2657000 stock point and build Stock; StageOne (parameter 1) builds too.
     assert_eq!(check_card(CARD_02, P100_16GB, 0), Ok(()));
     assert_eq!(check_card(CARD_02, P100_16GB, 1), Ok(()));
     assert_eq!(check_card(CARD_03, P100_16GB, 0), Ok(()));
+    assert_eq!(check_card(CARD_07, P100_16GB, 0), Ok(()));
+    assert_eq!(check_card(CARD_07, P100_16GB, 1), Ok(()));
+    assert_eq!(check_card_with_ladder(CARD_07, P100_16GB, 0, 0), Ok(()));
+    assert_eq!(
+        check_card_with_ladder(CARD_07, P100_16GB, 0, 1),
+        Err(Refusal::new(Why::LadderOff, 0x0700))
+    );
     assert_eq!(
         choose(ALL_AUTO, || check(CARD_02, 0, Ok(bytes.as_slice()))),
         Choice::Plan
@@ -192,11 +200,20 @@ fn ladder_parameter_withholds_recorded_tables() {
         Choice::Plan
     );
     assert_eq!(
+        choose(ALL_AUTO, || check(CARD_07, 0, Ok(bytes.as_slice()))),
+        Choice::Plan
+    );
+    assert_eq!(
         choose(ALL_AUTO, || check(CARD_02, 1, Ok(bytes.as_slice()))),
         Choice::Plan
     );
     // Withheld: no plan at any recorded address, and no file is requested.
-    for (card, packed) in [(CARD_02, 0x0200), (CARD_0A, 0x0a00), (CARD_09, 0x0900)] {
+    for (card, packed) in [
+        (CARD_02, 0x0200),
+        (CARD_07, 0x0700),
+        (CARD_0A, 0x0a00),
+        (CARD_09, 0x0900),
+    ] {
         assert_eq!(
             check_card_with_ladder(card, P100_16GB, 0, 1),
             Err(Refusal::new(Why::LadderOff, packed))

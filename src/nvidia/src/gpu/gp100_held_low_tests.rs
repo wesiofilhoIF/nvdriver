@@ -211,8 +211,9 @@ fn stage_1_has_a_twin_below_on_cards_0a_and_09_only() {
     let plan_09 = card_plan(0x09, PlanTop::Stock);
     assert_eq!(plan_09.top, 0x2b);
     assert_eq!(twin_clock(&plan_09, 0x2b), 2_505_000);
-    // The three-rung ladders: stage 1 is rung 1, right above rung 0, which is no twin.
-    for bus in [0x01, 0x02, 0x03] {
+    // The short ladders (3-rung 01/02/03 and 4-rung 07): stage 1 is rung 1, right above rung 0,
+    // which is no twin.
+    for bus in [0x01, 0x02, 0x03, 0x07] {
         let plan = card_plan(bus, PlanTop::Stock);
         assert_eq!(plan.top, 1);
         for rung in 0..plan.rungs.len() {

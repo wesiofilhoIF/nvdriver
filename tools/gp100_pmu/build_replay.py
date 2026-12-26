@@ -261,14 +261,31 @@ def selftest():
     if report_directory("/tmp/out/ready", "/tmp/out/rep") != Path("/tmp/out/rep"):
         print("SELFTEST FAIL: explicit --report-dir ignored")
         return 1
+    if parse_bus("07") != "07" or parse_bus("0A") != "0a":
+        print("SELFTEST FAIL: parse_bus valid normalization failed")
+        return 1
+    for bad_bus in ("7", "zz", "../", "0x07", "０７", ""):
+        try:
+            parse_bus(bad_bus)
+            print(f"SELFTEST FAIL: parse_bus accepted {bad_bus!r}")
+            return 1
+        except argparse.ArgumentTypeError:
+            pass
     print(f"SELFTEST OK: {summary['count']} records, {summary['total']} B, sha256={summary['sha256'][:16]}…, "
           f"stubs={report['stubs']}, record-0 used={summary['records'][0]['used']}")
     return 0
 
 
+def parse_bus(value):
+    """Validate a 2-hex-digit PCI bus number (normalized to lowercase)."""
+    if len(value) != 2 or any(ch not in "0123456789abcdefABCDEF" for ch in value):
+        raise argparse.ArgumentTypeError(f"expected 2-hex-digit bus number, got {value!r}")
+    return value.lower()
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description="Build/verify gp100-replay-<bus>.bin (GP1RPLY2)")
-    ap.add_argument("--bus", choices=["02", "03"], help="card bus number (02 or 03)")
+    ap.add_argument("--bus", type=parse_bus, help="2-hex-digit card bus number (e.g. 02, 03, 07)")
     ap.add_argument("--surface", help="surface-<bus>.bin (super-surface dump)")
     ap.add_argument("--emitted", help="emitted/cardN directory (<offset:06x>.bin files for #1..9)")
     ap.add_argument("--bodies", help="directory with <stock>.bin bodies (#11/#24/#40)")

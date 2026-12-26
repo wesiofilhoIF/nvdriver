@@ -33,6 +33,11 @@ pub fn duty_cap(domain: u16, bus: u8, device: u8, function: u8) -> u32 {
         // 02:00.0 / 03:00.0 (2026-12-20 stock windows): rail 1 at 810 MHz, 712.5 / 706.25 mV
         (0, 0x02, 0, 0) => 66,
         (0, 0x03, 0, 0) => 65,
+        // 07:00.0 (stock 580.196.11, 2026-12-26): deliberately conservative duty 62 matching
+        // stock's first point (rail 1 687.5 mV at period 160; later 810 MHz points reached
+        // 693.75 mV = duty 63, so non-plan modes refuse to arm at duty >= 63 while plan mode
+        // uses `plan_window`).
+        (0, 0x07, 0, 0) => 62,
         _ => 62,
     }
 }
@@ -477,6 +482,7 @@ mod tests {
         assert_eq!(duty_cap(0, 0x09, 0, 0), 68);
         assert_eq!(duty_cap(0, 0x02, 0, 0), 66);
         assert_eq!(duty_cap(0, 0x03, 0, 0), 65);
+        assert_eq!(duty_cap(0, 0x07, 0, 0), 62);
         assert_eq!(duty_cap(0, 0x0b, 0, 0), 62);
         assert_eq!(duty_cap(1, 0x09, 0, 0), 62);
         assert_eq!(duty_cap(0, 0x09, 0, 1), 62);
