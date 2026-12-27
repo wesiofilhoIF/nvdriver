@@ -647,20 +647,33 @@ static int nv_rs_pm_suspend_alive(struct pci_dev *pdev,
 
     stop_err = nv_rs_gpu_owner_runtime_stop(owner);
     if (!nv_rs_gpu_owner_gp107_runtime_retired(owner)) {
-        /* The signed Pascal runtime did not retire: its firmware and DMA stay
-         * owned and the device must not enter D3hot. Stock's dynamic-power
-         * wrapper (nv.c:4861-4922, rm_transition_dynamic_power in
-         * nv-kernel.o_binary) returns the transition error and leaves the GPU
-         * powered; it never forces a low-power state on failure. The begin
-         * functions already recorded the suspended flags before any power
-         * change, so roll them back here: the caller's resume rollback then
-         * sees an active machine and is a no-op instead of running
-         * nv_rs_pm_power_on_and_verify(), whose unretired-Pascal guard would
-         * push this still-owned device into D3hot with Bus Master disabled
-         * although suspend refused entry and the DMA drain was never proven. */
-        dev_warn(&pdev->dev, "Pascal runtime did not retire during PM suspend\n");
+        /* The signed Pascal runtime did not retire. nv_rs_gpu_owner_runtime_stop()
+         * above waits forever and joins the worker, so at this point retired=false
+         * means the worker is GONE with its firmware quarantined - the removal
+         * path's containment case, not a live-owner case. Never assume a live
+         * owner: verify the DMA fence and cut bus-master authority with the
+         * existing primitives (the removal path stops bus mastering once the
+         * worker is gone and defers the retained-DMA unmap; the lost path revokes
+         * before demanding the fence), keep the device in D0 with the rolled-back
+         * PM state, and report the stop error and the fence result instead of
+         * guessing. Stock leaves the device untouched on a failed transition
+         * (nv.c:4861-4922), but stock has no quarantined-firmware state whose
+         * retained DMA needs containment while powered. The begin functions
+         * already recorded the suspended flags before any power change, so roll
+         * them back here: the caller's resume rollback then sees an active
+         * machine and is a no-op instead of running nv_rs_pm_power_on_and_verify(),
+         * whose unretired-Pascal guard would push the device into D3hot although
+         * suspend refused entry and the DMA drain was never proven. */
+        bool dma_quiesced = nv_rs_gpu_owner_quiesce_retained_dma(owner);
+        nv_rs_pci_revoke_bus_master_for_suspend(lease);
         nv_rs_gpu_pm_suspend_rollback(nv_rs_gpu_owner_state(owner));
         nv_rs_pci_put(lease);
+        dev_err(&pdev->dev,
+                "Pascal runtime did not retire during PM suspend (stop err=%d); DMA fence %s, "
+                "bus mastering revoked, GPU left in D0%s\n",
+                stop_err,
+                dma_quiesced ? "verified" : "UNVERIFIED",
+                dma_quiesced ? "" : "; retaining DMA backing until reboot");
         return -EIO;
     }
     clean_err = nv_rs_gpu_pm_suspend_cleanup(gpu_id, false);
@@ -742,24 +755,30 @@ static int nv_rs_pm_do_suspend(struct device *dev, u32 action)
                  : nv_rs_pm_suspend_alive(pdev, owner, gpu_id, false);
 
     if (error) {
-        /* A refused entry (the signed Pascal runtime did not retire) rolled the PM state
-         * machine back before any power change, so nv_rs_pm_do_resume() below is a no-op
-         * for it and nobody else undoes what this attempt took. Stock pairs its modeset
-         * notifier with the successful power restoration only (nvidia_resume, nv.c:4586-4591),
-         * and a refusal never gets there: pair it back explicitly so a GPU that stayed
-         * running is not left marked suspended in DISP_IRQS, and reopen runtime USERD
-         * admission through the unverified path (ready(false) reopens admission only while
-         * no PM-lost latch is set; ready(true) would claim a BAR0/quarantine verification
-         * that never happened). Bus Master deliberately stays exactly as it was: the
-         * unretired runtime still owns its DMA and firmware, and revoking Bus Master from
-         * a live owner would stall its in-flight transactions — stock leaves the device
-         * untouched when a transition fails. Only the refusal rolls the flags back; a
-         * partial-entry failure keeps them for nv_rs_pm_do_resume()'s full restore (which
-         * performs both notifications itself on success). */
-        if (!lost && !nv_rs_gpu_pm_is_suspended(gpu)) {
+        /* A refused entry rolled the PM state machine back before any power change,
+         * so nv_rs_pm_do_resume() below is a no-op for it and nobody else undoes
+         * what this attempt took: pair the modeset notifier back so a GPU that
+         * stayed powered is not left marked suspended in DISP_IRQS. Stock pairs
+         * its notifier only with the successful power restoration (nvidia_resume,
+         * nv.c:4586-4591), which a refusal never reaches; the display engine was
+         * never quiesced by RM here (the teardown refused before engine work), so
+         * pairing back is safe even for a quarantined GPU.
+         *
+         * Do NOT reopen runtime USERD admission here. The contract is that only a
+         * successful runtime activation publishes it ("Only a successful runtime
+         * activation opens admission", rmapi_node.c; a verified PM resume clears
+         * the lost latch but never republishes an old runtime). After the refusal
+         * above the worker is joined and its firmware quarantined: reopening
+         * admission could map USERD into a runtime that will never run again on
+         * this boot. revoke_runtime_userd() earlier in this attempt already closed
+         * admission to mirror the runtime's real state; the next genuine activation
+         * or verified resume reopens it through the proper path.
+         *
+         * Only the refusal rolls the flags back; a partial-entry failure keeps them
+         * for nv_rs_pm_do_resume()'s full restore, which performs the notifications
+         * itself on success. */
+        if (!lost && !nv_rs_gpu_pm_is_suspended(gpu))
             nv_rs_modeset_notify_resume(gpu_id);
-            nv_rs_rmapi_runtime_userd_ready(gpu_id, false);
-        }
         nv_rs_pm_do_resume(dev);
     }
     if (diagnostic_locked)

@@ -9759,7 +9759,6 @@ impl LiveEngine {
         let mut runlist_preempt_issued = false;
         let mut recovery_ran = false;
         let mut gr_idle_clean = true;
-        let mut fifo_sweep_rejected = false;
         if self.active && !self.pci.is_null() {
             // Exact `_nv028267rm` teardown order (0x20 -> 0x10 -> 0x08/0x04 -> 0x01):
             // 1. Disable all channels ever bound/enabled (`0x800004 + 8*ch |= 0x800`).
@@ -9986,21 +9985,25 @@ impl LiveEngine {
             if gp100 && runlist_clean && gr_idle_clean
                 && self.fifo_pending_flags(self.used_runlists) != 0
             {
-                let confirmed = self.reset_gp100_channel_hardware(8)
+                // The sweep found work the scheduler-level drain missed: only a
+                // channel-hardware reset proven to drain the FIFO restores GR idle
+                // here. Rejection journal preservation is handled by
+                // `gp100_journal_hold` below, which covers every unconfirmed
+                // quiescence on GP100, not just this sweep.
+                gr_idle_clean = self.reset_gp100_channel_hardware(8)
                     && nv_rs_core::gpu::gr_golden::wait_gr_idle(self) == NvStatus::OK;
-                gr_idle_clean = confirmed;
-                // The sweep found work the scheduler-level drain missed. Until a
-                // confirmation succeeds, keep every journal the recheck needs:
-                // `used_runlists` drives the per-runlist PFIFO re-read (an emptied mask
-                // would sweep nothing and forget the bits that failed), the RC journals
-                // drive hold release, and the tracked TSG/channel lists drive preempt
-                // and unbind replay. Otherwise the retirement retry would verify against
-                // empty state and free the slot while engines still hold work.
-                fifo_sweep_rejected = !confirmed;
             }
         }
         runlist_clean &= scheduler_clean && channels_clean;
         let quiesced = runlist_clean && gr_idle_clean;
+        // GP100 keeps its retirement journals until quiescence ITSELF is confirmed -
+        // a rejected FIFO sweep, a failed GR idle (including a failed
+        // channel-hardware reset), or failed scheduler/channel steps alike. While
+        // anything is unconfirmed, `used_runlists` must keep naming the runlists whose
+        // PFIFO pending bits can still be set (the retry recheck reads per-runlist
+        // status only for set mask bits) and the RC holds / tracked TSG-channel lists
+        // must survive for the replay. Non-GP100 engines keep the historical behaviour.
+        let gp100_journal_hold = gp100 && !quiesced;
         // Keep hidden-BAR2 method-buffer mappings and plan intact while channel/runlist
         // retirement or GR idle remains unconfirmed so hardware retains its fault buffers
         // across recovery; unmap only once quiescence is confirmed.
@@ -10152,12 +10155,12 @@ impl LiveEngine {
                 }
             }
         }
-        // A rejected GP100 FIFO sweep keeps the retirement journals exactly as the
-        // unconfirmed state requires: `used_runlists` still names the runlists whose
-        // PFIFO pending bits failed confirmation, and the RC holds/tracked lists stay
+        // GP100 keeps its retirement journals until quiescence itself is confirmed
+        // (see `gp100_journal_hold` above): `used_runlists` still names the runlists
+        // whose PFIFO pending bits can remain set, and the RC holds/tracked lists stay
         // journalled for the retry replay. Only a clean (or fully confirmed) runlist
         // retirement forgets them.
-        if runlist_clean && !fifo_sweep_rejected {
+        if runlist_clean && !gp100_journal_hold {
             self.used_runlists = 0;
             self.scrub_ce.unissued_preempt = 0;
             self.scrub_ce.pending_sched_restore_mask = 0;
@@ -10168,7 +10171,7 @@ impl LiveEngine {
         } else {
             self.clear_runtime_vecs_preserving_unconfirmed(
                 gr_idle_clean,
-                runlist_clean && !fifo_sweep_rejected,
+                runlist_clean && !gp100_journal_hold,
                 quiesced && bar2_method_bufs_clean,
             );
         }
@@ -35752,6 +35755,87 @@ mod tests {
         assert_eq!(eng.scrub_ce.unissued_preempt, 1 << 6);
         // Phase 3: once the PFIFO status confirms drained, the same retry retires the
         // engine and forgets the journals with it.
+        mock.with(|m| {
+            m.plain_regs.insert(eng_status6, 0);
+        });
+        assert!(eng.retry_retirement(mock.pci()));
+        assert!(!eng.pt_quiescence_unconfirmed());
+        assert_eq!(eng.used_runlists, 0);
+        assert_eq!(eng.scrub_ce.unissued_preempt, 0);
+        assert_eq!(eng.scrub_ce.pending_sched_restore_mask, 0);
+        assert!(eng.tracked_channels.as_slice().is_empty());
+        assert!(eng.tracked_tsgs.as_slice().is_empty());
+    }
+
+    /// Round-3 regression: GP100 keeps its retirement journals for ANY unconfirmed
+    /// quiescence, not just a rejected FIFO sweep. With GR busy (`wait_gr_idle` fails and
+    /// the reason-4 channel-hardware reset fails while PFIFO still shows pending) the
+    /// runlist drain IS clean, so the old code cleared `used_runlists`/journals anyway and
+    /// a later retry could sweep `fifo_pending_flags(0)` - forgetting every per-runlist
+    /// bit - and free the slot. The journals must survive until GR goes idle AND the FIFO
+    /// confirms drained; covers the bad-read variant through the real retry entry point.
+    #[test]
+    fn gp100_deactivate_gr_busy_keeps_journal_until_confirmed() {
+        let mock = MockPraminGuard::install();
+        let mut eng = LiveEngine::new();
+        eng.active = true;
+        eng.gpu_id = 7;
+        eng.pci = mock.pci();
+        eng.arch_mode = EngineArchMode::Pascal(ChipId::Gp100);
+        eng.gp107_graphics = Some(crate::gp107_firmware::Gp107RuntimeResources::test_gp100());
+        eng.used_runlists = 1 << 6;
+        assert!(eng.tracked_channels.push(1).is_some());
+        assert!(eng.tracked_tsgs.push(TsgTrack { tsg_id: 6, runlist: 6 }).is_some());
+        eng.scrub_ce.pending_sched_restore_mask = 1 << 6;
+        eng.scrub_ce.unissued_preempt = 1 << 6;
+        let eng_status6: u64 =
+            u64::from(legacy_fifo::NV_PFIFO_ENG_RUNLIST_STATUS_BASE) + 8 * 6;
+        mock.with(|m| {
+            m.latching_regs.push(SCHED_DISABLE_REG);
+            m.pmc_enable = Some(0);
+            m.plain_regs.insert(TSG_PREEMPT_REG, 0);
+            m.plain_regs.insert(RUNLIST_PREEMPT_REG, 0);
+            // Runlist 6 PFIFO status keeps reporting pending work...
+            m.plain_regs
+                .insert(eng_status6, legacy_fifo::NV_PFIFO_ENG_RUNLIST_PENDING_BIT);
+            // ...and GR never goes idle.
+            m.gr_busy_forever = true;
+        });
+        let _ = take_test_notes();
+        // Phase 1: the drain completes but GR stays busy and the reason-4 reset fails on
+        // the pending FIFO. Quiescence is unconfirmed with runlist_clean true: the old
+        // code cleared the journals here; they must survive.
+        assert!(!eng.deactivate());
+        assert!(eng.pt_quiescence_unconfirmed());
+        assert_eq!(eng.used_runlists, 1 << 6);
+        assert_eq!(eng.scrub_ce.pending_sched_restore_mask, 1 << 6);
+        assert!(!eng.tracked_channels.as_slice().is_empty());
+        assert!(!eng.tracked_tsgs.as_slice().is_empty());
+        let notes = take_test_notes();
+        assert!(notes
+            .iter()
+            .any(|(code, value)| *code == 0x4c47_0343 && value & 0xff == 4));
+        // The FIFO sweep itself cannot run while GR idle is unconfirmed.
+        assert!(!notes
+            .iter()
+            .any(|(code, value)| *code == 0x4c47_0343 && value & 0xff == 8));
+        // Phase 2: GR idle on retry, PFIFO still pending -> the sweep rejects and the
+        // journals survive again.
+        mock.with(|m| {
+            m.gr_busy_forever = false;
+        });
+        assert!(!eng.retry_retirement(mock.pci()));
+        assert!(eng.pt_quiescence_unconfirmed());
+        assert_eq!(eng.used_runlists, 1 << 6);
+        // Phase 3: a failed status read stays pending (fail-closed).
+        mock.with(|m| {
+            m.plain_regs.insert(eng_status6, u32::MAX);
+        });
+        assert!(!eng.retry_retirement(mock.pci()));
+        assert!(eng.pt_quiescence_unconfirmed());
+        assert_eq!(eng.used_runlists, 1 << 6);
+        // Phase 4: confirmation drains the FIFO; the retry retires and forgets the
+        // journals with it.
         mock.with(|m| {
             m.plain_regs.insert(eng_status6, 0);
         });

@@ -1,30 +1,37 @@
-"""Runtime/system PM refusal (pci_driver.c): what a suspend that refuses D3hot entry must
-leave behind, and what its rollback may and may not touch.
+"""Runtime/system PM refusal (pci_driver.c): containment, containment, and what a refused
+suspend must leave behind.
 
-Regression coverage for two review findings:
+Regression coverage for review findings across rounds:
 
-1. A Pascal runtime suspend that refused entry because the signed runtime did not retire
-   ran the caller's automatic ``nv_rs_pmops_runtime_resume()`` rollback; with the suspended
-   flags recorded before any power change, that rollback reached
-   ``nv_rs_pm_power_on_and_verify()``'s unretired-Pascal guard and forced the still-owned
-   device into D3hot with Bus Master disabled although suspend never entered low power and
-   the DMA drain was never proven. Stock returns the transition error and leaves the GPU
-   powered (nv.c:4861-4922; rm_transition_dynamic_power disassembly of nv-kernel.o_binary,
-   SHA-256 43d59d125312df2cfed9231deb1b77a4dd17fa142470a1f9e46e08eff9a046e5, REA objdump
-   evidence ev_7990fbed21a4b9c8354d8e4ed5012530e8d8de67f9e3c7504252584697c18c78). The
-   refusal rolls the PmState machine back through ``nv_rs_gpu_pm_suspend_rollback`` so the
-   resume rollback is a no-op and the device stays in D0.
+1. Refusal rollback (round 1): a Pascal runtime suspend that refused D3hot entry ran the
+   caller's automatic ``nv_rs_pmops_runtime_resume()`` rollback; with the suspended flags
+   recorded before any power change, that rollback reached
+   ``nv_rs_pm_power_on_and_verify()``'s unretired-Pascal guard and forced the device into
+   D3hot although suspend never entered low power. Stock returns the transition error and
+   leaves the GPU powered (nv.c:4861-4922; rm_transition_dynamic_power disassembly of
+   nv-kernel.o_binary, SHA-256 43d59d125312df2cfed9231deb1b77a4dd17fa142470a1f9e46e08eff9a046e5,
+   REA objdump evidence ev_7990fbed21a4b9c8354d8e4ed5012530e8d8de67f9e3c7504252584697c18c78).
+   The refusal rolls the PmState machine back so the resume rollback is a no-op.
 
-2. On the system-sleep path the attempt takes two adapter-level actions before the engine
-   teardown can refuse: ``nv_rs_modeset_notify_suspend()`` (marks the GPU suspended in
-   DISP_IRQS) and ``nv_rs_rmapi_revoke_runtime_userd()`` (closes USERD admission). Stock
-   pairs its modeset notifier only with the successful power restoration (nvidia_resume,
-   nv.c:4586-4591), and a refusal never gets there: the refused-entry rollback now pairs
-   the notifier back and reopens USERD admission through the unverified path
-   (``ready(false)`` never claims a verification that did not happen, and never touches a
-   PM-lost latch). Bus Master deliberately stays exactly as it was: the unretired runtime
-   still owns its DMA and firmware, and revoking Bus Master from a live owner would stall
-   its in-flight transactions.
+2. Refusal containment (round 3, A1): ``nv_rs_gpu_owner_runtime_stop()`` waits forever and
+   JOINS the worker, so at refusal retired=false means the worker is gone with its firmware
+   quarantined - the removal path's containment case, never a proven live owner. The
+   refusal branch must therefore contain DMA with the existing primitives instead of
+   leaving Bus Master enabled: verify the fence (``quiesce_retained_dma``), revoke Bus
+   Master for suspend (``revoke_bus_master_for_suspend``, which the next genuine resume
+   consumes through its retained-DMA machinery while the automatic rollback's bounded stop
+   still succeeds because the worker is joined), keep D0, and report the stop error and
+   the fence result. Covered here for BOTH the runtime and the system-sleep path, including
+   the fence-unverified variant.
+
+3. Notification unwind (rounds 2-3, M1/minor): the refused system-suspend attempt already
+   took the modeset notifier and closed USERD admission. Stock pairs its notifier only with
+   the successful power restoration (nvidia_resume, nv.c:4586-4591), which a refusal never
+   reaches, so the refusal pairs the notifier back. It must NOT reopen runtime USERD
+   admission: only a successful runtime activation publishes it (rmapi_node.c contract; a
+   verified PM resume clears the lost latch but never republishes an old runtime), and the
+   common refusal state is a joined worker with quarantined firmware that will never run
+   again on this boot.
 
 The fake PmState below models the real contract in src/nvidia/kernel/gpu.rs: the begin
 functions record the suspended flags before any power change, ``..._rollback`` forgets
@@ -83,13 +90,14 @@ static int rt_decision, sys_decision;
 
 /* Scenario controls and observations. */
 static bool lost, no_retire, gp107_retired, runtime_lost_flag;
+static bool quiesce_fence_ok, stop_bounded_fails;
 static u32 quarantine_value;
 static int stop_rc, save_error, set_power_error, enable_mem_error, bus_master_error;
 static int stops, rollbacks, d3hot_calls, clear_master_calls, disable_device_calls;
 static int enable_mem_calls, restore_state_calls, saves, userd_revokes, userd_ready;
 static int engine_events, modeset_resumes, err_schedules, runtime_starts, gen_advances;
 static int modeset_suspend_notifies, finishes, forget_heap_zeroes, resume_fails;
-static int reconciles, err_flushes;
+static int reconciles, err_flushes, quiesce_calls, revoke_calls;
 static bool last_userd_lost, last_userd_verified;
 static bool master_enabled, device_enabled;
 
@@ -100,8 +108,9 @@ static void nv_rs_pci_put(struct nv_rs_pci *p) { (void)p; }
 static void nv_rs_pci_advance_suspend_dma_gen(struct nv_rs_pci *p) { (void)p; gen_advances++; }
 static bool nv_rs_pci_is_suspend_dma_revoked(struct nv_rs_pci *p) { return p != NULL && p->revoked; }
 static bool nv_rs_pci_clear_suspend_dma_revoked(struct nv_rs_pci *p) { bool old = p->revoked; p->revoked = false; return old; }
-static void nv_rs_pci_revoke_bus_master_for_suspend(struct nv_rs_pci *p)
+__attribute__((unused)) static void nv_rs_pci_revoke_bus_master_for_suspend(struct nv_rs_pci *p)
 {
+    revoke_calls++;
     if (p) { p->revoked = true; master_enabled = false; }
 }
 static int nv_rs_pci_bus_master(struct nv_rs_pci *p, bool on)
@@ -122,6 +131,16 @@ static int nv_rs_pci_save_state_master_disabled(struct pci_dev *pdev)
     (void)pdev;
     saves++;
     return save_error;
+}
+/* Removal-path containment primitive: true only when the worker is fully gone AND the
+ * DMA fence verified. The worker always is gone here (runtime_stop joins it), so the
+ * knob models the fence outcome only. Marked unused-tolerant so this harness also
+ * compiles against driver revisions whose refusal branch predates the containment. */
+__attribute__((unused)) static bool nv_rs_gpu_owner_quiesce_retained_dma(struct nv_rs_gpu_owner *o)
+{
+    (void)o;
+    quiesce_calls++;
+    return quiesce_fence_ok;
 }
 
 static void pci_clear_master(struct pci_dev *p) { (void)p; master_enabled = false; clear_master_calls++; }
@@ -172,10 +191,12 @@ static const bool *nv_rs_gpu_owner_runtime_pm_parked(struct nv_rs_gpu_owner *o)
 static bool nv_rs_gpu_owner_trylock_diagnostic_open(struct nv_rs_gpu_owner *o) { (void)o; return true; }
 static void nv_rs_gpu_owner_unlock_diagnostic_open(struct nv_rs_gpu_owner *o) { (void)o; }
 static int nv_rs_gpu_owner_runtime_start(struct nv_rs_gpu_owner *o) { (void)o; runtime_starts++; return 0; }
+/* The worker was joined by the wait-forever stop above, so a bounded stop of it always
+ * succeeds; the knob models a genuinely stuck worker for other paths. */
 static bool nv_rs_gpu_owner_runtime_stop_bounded(struct nv_rs_gpu_owner *o, unsigned int ms)
 {
     (void)o; (void)ms;
-    return !no_retire;
+    return !stop_bounded_fails;
 }
 static bool nv_rs_gpu_owner_runtime_lost(struct nv_rs_gpu_owner *o) { (void)o; return runtime_lost_flag; }
 static bool nv_rs_gpu_owner_stop_lost_runtime(struct nv_rs_gpu_owner *o) { (void)o; return !lost; }
@@ -239,7 +260,7 @@ static void nv_rs_rmapi_revoke_runtime_userd(u32 id, bool pm_lost)
     userd_revokes++;
     last_userd_lost = pm_lost;
 }
-static void nv_rs_rmapi_runtime_userd_ready(u32 id, bool verified_pm_resume)
+__attribute__((unused)) static void nv_rs_rmapi_runtime_userd_ready(u32 id, bool verified_pm_resume)
 {
     (void)id;
     userd_ready++;
@@ -255,6 +276,8 @@ static void reset(void)
 {
     lost = no_retire = gp107_retired = runtime_lost_flag = false;
     last_userd_lost = last_userd_verified = false;
+    quiesce_fence_ok = true;
+    stop_bounded_fails = false;
     quarantine_value = NV_RS_PM_QUARANTINE_NONE;
     rt_decision = sys_decision = 1;
     stop_rc = save_error = set_power_error = enable_mem_error = bus_master_error = 0;
@@ -262,7 +285,7 @@ static void reset(void)
     enable_mem_calls = restore_state_calls = saves = userd_revokes = userd_ready = 0;
     engine_events = modeset_resumes = err_schedules = runtime_starts = gen_advances = 0;
     modeset_suspend_notifies = finishes = forget_heap_zeroes = resume_fails = 0;
-    reconciles = err_flushes = 0;
+    reconciles = err_flushes = quiesce_calls = revoke_calls = 0;
     master_enabled = true;
     device_enabled = true;
     pm_flags = 0;
@@ -275,24 +298,40 @@ static void reset(void)
 MAIN = r"""
 int main(void)
 {
-    /* A refusal: the signed Pascal runtime did not retire, so suspend must refuse D3hot
-     * entry, roll the PM state machine back, and the automatic resume rollback must be
-     * a no-op that leaves the still-owned device powered in D0. */
+    /* Runtime refusal: the signed Pascal runtime did not retire (worker joined, firmware
+     * quarantined), so suspend refuses D3hot entry, CONTAINS DMA with the existing
+     * primitives (fence verification + Bus Master revocation), rolls the PM state machine
+     * back, and the automatic resume rollback stays a no-op: the device stays powered in
+     * D0, never pushed to D3hot, with DMA authority cut. The revoked flag is consumed by
+     * the rollback's retained-DMA machinery; the bounded stop of the joined worker
+     * succeeds, so no D3hot push happens there either. */
     reset();
     no_retire = true;
     assert(nv_rs_pmops_runtime_suspend(&g_pdev.dev) == -EBUSY);
     assert(stops == 1 && rollbacks == 1);
-    assert(d3hot_calls == 0 && clear_master_calls == 0);
-    assert(g_pdev.current_state == PCI_D0);
-    assert(enable_mem_calls == 0 && restore_state_calls == 0);
-    assert(master_enabled && device_enabled);
-    assert(gen_advances == 0 && pm_flags == 0);
+    assert(quiesce_calls == 1 && revoke_calls == 1);
+    assert(!master_enabled && g_lease.revoked);
+    assert(d3hot_calls == 0 && g_pdev.current_state == PCI_D0);
+    assert(enable_mem_calls == 0 && restore_state_calls == 0 && gen_advances == 0);
+    assert(device_enabled && pm_flags == 0);
+
+    /* Runtime refusal with an UNVERIFIED fence: containment still runs (Bus Master is
+     * revoked regardless), the state machine still rolls back, and the device still stays
+     * in D0 - the fence failure is reported, not guessed away. */
+    reset();
+    no_retire = true;
+    quiesce_fence_ok = false;
+    assert(nv_rs_pmops_runtime_suspend(&g_pdev.dev) == -EBUSY);
+    assert(quiesce_calls == 1 && revoke_calls == 1 && !master_enabled && g_lease.revoked);
+    assert(rollbacks == 1 && d3hot_calls == 0 && g_pdev.current_state == PCI_D0);
 
     /* Happy path: a retired runtime suspends (Bus Master off, device disabled, state left
-     * to the PCI core) and the next runtime resume powers back on and restores Bus Master. */
+     * to the PCI core) and the next runtime resume powers back on and restores Bus Master.
+     * No containment call belongs on this path. */
     reset();
     assert(nv_rs_pmops_runtime_suspend(&g_pdev.dev) == 0);
     assert(gp107_retired && stops == 1 && rollbacks == 0);
+    assert(quiesce_calls == 0 && revoke_calls == 0);
     assert(!master_enabled && !device_enabled && saves == 1 && gen_advances == 1);
     assert(!g_pdev.state_saved && d3hot_calls == 0);
     /* Model the PCI core entering D3hot after the callback succeeded. */
@@ -305,11 +344,13 @@ int main(void)
     /* Partial entry failure: the state save failed after Bus Master was cleared and the
      * device disabled. The flags stay recorded (no refusal happened), so the automatic
      * rollback resume runs inside the callback and restores service instead of pushing
-     * the device to D3hot. */
+     * the device to D3hot. No containment call either: entry began, so the normal restore
+     * owns recovery. */
     reset();
     save_error = -EIO;
     assert(nv_rs_pmops_runtime_suspend(&g_pdev.dev) == -EBUSY);
     assert(rollbacks == 0 && saves == 1 && d3hot_calls == 0);
+    assert(quiesce_calls == 0 && revoke_calls == 0);
     assert(g_pdev.current_state == PCI_D0);
     assert(enable_mem_calls >= 1 && master_enabled && device_enabled);
     assert(restore_state_calls >= 1 && pm_flags == 0);
@@ -326,29 +367,30 @@ int main(void)
     assert(err_schedules >= 1 && g_pdev.current_state == PCI_D3hot);
     assert(pm_flags & PM_FLAG_RUNTIME_SUSPENDED);
 
-    /* System-suspend refusal: the attempt took the modeset notifier and closed USERD
-     * admission before the refusal. The rolled-back state makes nv_rs_pm_do_resume() a
-     * no-op, so the refusal itself must pair the notifier back and reopen admission
-     * through the unverified path. Bus Master stays untouched: the unretired runtime
-     * still owns its DMA, and yanking it from a live owner would stall in-flight
-     * transactions. */
+    /* System-suspend refusal: same containment as the runtime path, plus the notification
+     * unwind - the modeset notifier pairs back, and USERD admission stays CLOSED (only a
+     * successful runtime activation publishes it; a joined worker with quarantined firmware
+     * must not get USERD mappings back). */
     reset();
     no_retire = true;
     assert(nv_rs_pm_do_suspend(&g_pdev.dev, NV_RS_PM_ACTION_STANDBY) == -EIO);
-    assert(rollbacks == 1 && d3hot_calls == 0 && clear_master_calls == 0 && gen_advances == 0);
-    assert(g_pdev.current_state == PCI_D0 && master_enabled && device_enabled);
+    assert(rollbacks == 1 && d3hot_calls == 0 && gen_advances == 0);
+    assert(quiesce_calls == 1 && revoke_calls == 1 && !master_enabled && g_lease.revoked);
+    assert(g_pdev.current_state == PCI_D0 && device_enabled);
     assert(modeset_suspend_notifies == 1 && modeset_resumes == 1);
     assert(userd_revokes == 1 && !last_userd_lost);
-    assert(userd_ready == 1 && !last_userd_verified);
+    assert(userd_ready == 0 && !last_userd_verified);
     assert(pm_flags == 0 && reconciles == 0);
 
     /* Control, partial entry failure on the system path: the flags stay recorded, so the
      * unwind predicate excludes it and nv_rs_pm_do_resume()'s full restore performs the
-     * pairing itself (verified USERD ready + notifier + runtime PM reconciliation). */
+     * pairing itself (verified USERD ready + notifier + runtime PM reconciliation). No
+     * containment call: entry began. */
     reset();
     save_error = -EIO;
     assert(nv_rs_pm_do_suspend(&g_pdev.dev, NV_RS_PM_ACTION_STANDBY) == -EIO);
     assert(rollbacks == 0 && saves == 1 && d3hot_calls == 0);
+    assert(quiesce_calls == 0 && revoke_calls == 0);
     assert(modeset_suspend_notifies == 1 && modeset_resumes == 1);
     assert(userd_revokes == 1 && userd_ready == 1 && last_userd_verified);
     assert(master_enabled && device_enabled && g_pdev.current_state == PCI_D0);
