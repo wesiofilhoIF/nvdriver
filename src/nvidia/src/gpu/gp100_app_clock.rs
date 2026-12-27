@@ -415,7 +415,8 @@ pub struct UpFailures {
     ceiling: usize,
     /// Failed moves up since the last move up that arrived.
     failed: u32,
-    /// The ceiling went below the floor rung (`floor_rung`): no move up either.
+    /// The ceiling went below the floor rung (`floor_rung`, or `min_floor` via
+    /// `failed_up_floor`): no move up either.
     floored: bool,
     /// When the ceiling was last lowered (ms on the monotonic clock).
     lowered_ms: u64,
@@ -473,6 +474,29 @@ impl UpFailures {
     }
 
     /// A move up from `held` to `failed` did not arrive and the way back to `held` did, at
+    /// `now_ms`. A ceiling below `min_floor` stops the moves up too.
+    pub fn failed_up_floor(
+        &mut self,
+        plan: &Plan,
+        held: usize,
+        failed: usize,
+        min_floor: usize,
+        now_ms: u64,
+    ) -> AfterUpFailure {
+        self.failed = self.failed.saturating_add(1);
+        self.lowered_ms = now_ms;
+        self.ceiling = self.ceiling.min(lowered_ceiling(plan, held, failed));
+        if self.ceiling < min_floor {
+            self.floored = true;
+        }
+        if self.stopped() {
+            AfterUpFailure::Stopped
+        } else {
+            AfterUpFailure::Lowered(self.ceiling)
+        }
+    }
+
+    /// A move up from `held` to `failed` did not arrive and the way back to `held` did, at
     /// `now_ms`. A ceiling below the floor rung (`floor_rung`) stops the moves up too.
     pub fn failed_up(
         &mut self,
@@ -481,17 +505,7 @@ impl UpFailures {
         failed: usize,
         now_ms: u64,
     ) -> AfterUpFailure {
-        self.failed = self.failed.saturating_add(1);
-        self.lowered_ms = now_ms;
-        self.ceiling = self.ceiling.min(lowered_ceiling(plan, held, failed));
-        if self.ceiling < floor_rung(plan.rungs) {
-            self.floored = true;
-        }
-        if self.stopped() {
-            AfterUpFailure::Stopped
-        } else {
-            AfterUpFailure::Lowered(self.ceiling)
-        }
+        self.failed_up_floor(plan, held, failed, floor_rung(plan.rungs), now_ms)
     }
 }
 

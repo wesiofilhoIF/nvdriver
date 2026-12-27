@@ -17,10 +17,12 @@
 //! the node lock, which a busy ioctl stream can hold for many seconds): `TRIP_READINGS`
 //! readings in a row at or above the threshold (`threshold_c`: `SLOWDOWN_C`, or a lower test
 //! value) lower the limit moves' ceiling to rung 0 (`405 MHz`) when the plan has a soft tier
-//! (`has_soft`, including cards `07`, `0a`, and `09` under both `Stock` and `StageOne`), or to
+//! (`has_soft`, including cards `07`, `0a`, and `09` under both `Stock` and `StageOne`, and
+//! sparse cards `01`/`02`/`03` only under `Stock` where `plan_rung = 2 > soft_start = 1`), or to
 //! the floor rung (`gp100_app_clock::floor_rung`, the highest rung at or below 797 MHz:
 //! 784.5 MHz on card 0a, 759 MHz on card 09, 0 on sparse cards `01`/`02`/`03`) only when
-//! `!has_soft` (the idle drop to rung 0 still goes); it is released once every reading for
+//! `!has_soft` (including sparse cards `01`/`02`/`03` under `StageOne`; the idle drop to rung 0
+//! still goes); it is released once every reading for
 //! `RELEASE_MS` was at least `RELEASE_BELOW_C` under the threshold. A reading that is not a
 //! temperature engages the ceiling at the same hard floor (rung 0 when `has_soft`, else
 //! `floor_rung`; fail-closed) and holds it until valid readings return at least
@@ -28,18 +30,32 @@
 //! own checked move (`Rtos::follow_limit`), at the next hold tick that gets the node lock.
 //!
 //! When a clock plan climbs above `soft_start`, a non-emergency adaptive second tier
-//! (`SoftCeiling`, stock divergence SD-94) sits `SOFT_BELOW_C` below the hard threshold:
-//! `TRIP_READINGS` readings in a row at or above `threshold_c - SOFT_BELOW_C` engage at
-//! `soft_start` (from `soft_bounds`, up to `SOFT_START_MAX_KHZ`, `974.5 MHz` doubled on the
-//! flat `Vmin` floor) and then adapt by `SOFT_STEP_RUNGS` between `soft_start` and `soft_min`
-//! (power-cap floor) while settled: `SOFT_STEP_DOWN_S` consecutive readings at or above
-//! `threshold_c - SOFT_STEP_BELOW_C` or `TRIP_READINGS` consecutive readings at or above
-//! `threshold_c - SOFT_FAST_STEP_BELOW_C` step down; `RELEASE_MS` at or below
-//! `threshold_c - SOFT_STEP_UP_BELOW_C` steps up toward `soft_start`; `RELEASE_MS` at or below
-//! `threshold_c - SOFT_BELOW_C - SOFT_RELEASE_BELOW_C` releases fully. Sensor loss is handled
-//! by `Ceiling`; while the hard ceiling is engaged, `SoftCeiling` stays armed silently
-//! (preserving any lower already-walked soft rung) so release steps from the hard emergency
-//! floor (rung 0 when `has_soft`) into the active soft rung until its own cooldown completes.
+//! (`SoftCeiling`, stock divergence SD-94) sits below the hard threshold:
+//! - Standard profile (`passive = false`: cards `0a`, `09`, and sparse `01`/`02`/`03` under
+//!   `Stock`): `TRIP_READINGS` readings in a row at or above `threshold_c - SOFT_BELOW_C` engage
+//!   at `soft_start` (from `soft_bounds`, up to `SOFT_START_MAX_KHZ`, `974.5 MHz` doubled on the
+//!   flat `Vmin` floor) and then adapt by `SOFT_STEP_RUNGS` between `soft_start` and `soft_min`
+//!   (power-cap floor) while settled: `SOFT_STEP_DOWN_S` consecutive readings at or above
+//!   `threshold_c - SOFT_STEP_BELOW_C` or `TRIP_READINGS` consecutive readings at or above
+//!   `threshold_c - SOFT_FAST_STEP_BELOW_C` step down; `RELEASE_MS` at or below
+//!   `threshold_c - SOFT_STEP_UP_BELOW_C` steps up toward `soft_start`; `RELEASE_MS` at or below
+//!   `threshold_c - SOFT_BELOW_C - SOFT_RELEASE_BELOW_C` releases fully.
+//! - Passive power-aware profile (`passive = true`, `passive_soft_card`: `0000:07:00.0` via
+//!   `soft_config` and `reading_with`, fed by `RecentPower` / `PowerState`): reaches down to rung
+//!   1 (`544.0 MHz`, keeping rung 0 strictly for hard emergency / idle) through `mid_rung`
+//!   (`696.0 MHz`, rung 5 on `LADDER_07`), engages on 2 readings at
+//!   `threshold - PASSIVE_ENGAGE_BELOW_C` or immediately on 1 reading when a fast-path rule
+//!   matches, clamps targets to `power_floor` while `current_rung > soft_start` (two-hop voltage
+//!   safety guard, also enforced at move-command time by `clamp_passive_move`, so sub-`797 MHz`
+//!   moves always run from the flat `700/706.25 mV` plateau), waits for post-move power during
+//!   `PowerState::Pending` (`POST_MOVE_GRACE_MS`) without firing the missing-power `76 C` drop,
+//!   steps up every `PASSIVE_STEP_UP_MS` (4 s) when settled, not rising, and within the power
+//!   thresholds, and releases after `RELEASE_MS` at or below `threshold - PASSIVE_RELEASE_BELOW_C`.
+//!
+//! Sensor loss is handled by `Ceiling`; while the hard ceiling is engaged, `SoftCeiling` stays
+//! armed silently (preserving any lower already-walked soft rung) so release steps from the hard
+//! emergency floor (rung 0 when `has_soft`) into the active soft rung until its own cooldown
+//! completes.
 
 use super::gp100_ladder::Rung;
 
@@ -77,6 +93,162 @@ pub const SOFT_STEP_RUNGS: usize = 2;
 /// Highest doubled GPC clock `soft_bounds` chooses as `soft_start` (`974.5 MHz`, efficiency knee
 /// on the flat `Vmin` floor).
 pub const SOFT_START_MAX_KHZ: u32 = 1_949_000;
+/// Maximum age (ms) for a power reading in `RecentPower` to be treated as fresh.
+pub const POWER_FRESH_MS: u64 = 3_000;
+/// Post-move grace period (ms) during which `RecentPower::sample` returns `PowerState::Pending`
+/// after a clock move finishes (covers the arrival tick where `hold.thermal()` runs before
+/// `hold.power()`, plus 1 tick margin).
+pub const POST_MOVE_GRACE_MS: u64 = 2_000;
+/// Highest doubled GPC clock `soft_config` selects as `mid_rung` for passive cards
+/// (`696.0 MHz`, rung 5 on `LADDER_07`).
+pub const PASSIVE_MID_MAX_KHZ: u32 = 1_392_000;
+/// Passive soft engage threshold offset below `hard_threshold` (`72 °C` at `80 °C`).
+pub const PASSIVE_ENGAGE_BELOW_C: u32 = 8;
+/// Consecutive readings at or above the passive engage threshold to engage at `soft_start`.
+pub const PASSIVE_ENGAGE_READINGS: u8 = 2;
+/// Passive soft full-release offset below `hard_threshold` (`70 °C` at `80 °C`), independent of
+/// `PASSIVE_ENGAGE_BELOW_C`; requires `RELEASE_MS`.
+pub const PASSIVE_RELEASE_BELOW_C: u32 = 10;
+/// Passive normal step-down threshold offset below `hard_threshold` (`75 °C` at `80 °C`).
+pub const PASSIVE_STEP_DOWN_BELOW_C: u32 = 5;
+/// Consecutive settled readings meeting the passive normal step-down rule before stepping down.
+pub const PASSIVE_STEP_DOWN_READINGS: u8 = 2;
+/// Power threshold (mW) for the passive normal step-down rule.
+pub const PASSIVE_STEP_DOWN_MW: u32 = 95_000;
+/// Passive fast-path jump to `power_floor`: `hard - 6 C` (`74 °C`) and `>= 150 W`.
+pub const PASSIVE_FAST_BOOST_BELOW_C: u32 = 6;
+pub const PASSIVE_FAST_BOOST_MW: u32 = 150_000;
+/// Passive fast-path jump to `soft_min`: `hard - 4 C` (`76 °C`) and `>= 100 W` (or
+/// `PowerState::Unavailable`).
+pub const PASSIVE_FAST_MIN_BELOW_C: u32 = 4;
+pub const PASSIVE_FAST_MIN_MW: u32 = 100_000;
+/// Passive fast-path backstop to `mid_rung`: `hard - 2 C` (`78 °C`).
+pub const PASSIVE_FAST_MID_BELOW_C: u32 = 2;
+/// Passive fast-path backstop to `soft_min`: `hard - 1 C` (`79 °C`), regardless of power.
+pub const PASSIVE_FAST_FLOOR_BELOW_C: u32 = 1;
+/// Passive power-aware step-up interval (ms) and minimum sample count.
+pub const PASSIVE_STEP_UP_MS: u64 = 4_000;
+pub const PASSIVE_STEP_UP_SAMPLES: u8 = 4;
+/// Passive warm step-up (`+SOFT_STEP_RUNGS`): `<= hard - 4 C` (`76 °C`) and mean `<= 80 W`.
+pub const PASSIVE_STEP_UP_WARM_BELOW_C: u32 = 4;
+pub const PASSIVE_STEP_UP_WARM_MW: u32 = 80_000;
+/// Passive cool step-up (`+PASSIVE_STEP_UP_FAST_RUNGS`): `<= hard - 6 C` (`74 °C`) and mean `<= 95 W`.
+pub const PASSIVE_STEP_UP_COOL_BELOW_C: u32 = 6;
+pub const PASSIVE_STEP_UP_COOL_MW: u32 = 95_000;
+pub const PASSIVE_STEP_UP_FAST_RUNGS: usize = 4;
+
+/// Cards configured for the power-aware passive `SoftCeiling` profile (stock divergence SD-94).
+pub const fn passive_soft_card(domain: u16, bus: u8, device: u8, function: u8) -> bool {
+    matches!((domain, bus, device, function), (0, 0x07, 0, 0))
+}
+
+/// Power-reading state extracted from `RecentPower` (stock divergence SD-94).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PowerState {
+    /// Fresh hardware power readings from the current rung.
+    Fresh { latest_mw: u32, max2_mw: u32 },
+    /// A clock move is in flight or just finished; waiting (within post-move grace) for
+    /// the first post-move hardware reading. Power-gated rules wait; temperature-only
+    /// rules (72 C engage, 78 C -> mid_rung, 79 C -> soft_min, 75 C rising, hard 80 C)
+    /// stay active.
+    Pending,
+    /// No valid hardware power reading for longer than `POWER_FRESH_MS` (past any
+    /// post-move grace): fail-safe applies at `>= hard - 4 C`.
+    Unavailable,
+}
+
+/// Two most recent valid board power readings (mW) with monotonic millisecond timestamps,
+/// cleared across clock moves with a short post-move grace window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RecentPower {
+    mw: [u32; 2],
+    ms: [u64; 2],
+    grace_until_ms: u64,
+}
+
+impl RecentPower {
+    pub const NEW: Self = Self {
+        mw: [0; 2],
+        ms: [NEVER; 2],
+        grace_until_ms: 0,
+    };
+
+    /// Clears pre-move readings when a clock move enters flight so stale power never leaks onto
+    /// the next rung.
+    pub fn begin_move(&mut self) {
+        self.mw = [0; 2];
+        self.ms = [NEVER; 2];
+        self.grace_until_ms = 0;
+    }
+
+    /// Clears pre-move readings when a clock move finishes and starts the post-move grace window.
+    pub fn end_move(&mut self, now_ms: u64) {
+        self.mw = [0; 2];
+        self.ms = [NEVER; 2];
+        self.grace_until_ms = now_ms.saturating_add(POST_MOVE_GRACE_MS);
+    }
+
+    /// Shifts in a valid positive reading and ends any post-move grace; `None` and `0` are
+    /// ignored without refreshing timestamps.
+    pub fn record(&mut self, mw: Option<u32>, now_ms: u64) {
+        let Some(v) = mw.filter(|&v| v > 0) else {
+            return;
+        };
+        self.mw[1] = self.mw[0];
+        self.ms[1] = self.ms[0];
+        self.mw[0] = v;
+        self.ms[0] = now_ms;
+        self.grace_until_ms = 0;
+    }
+
+    /// Returns the power-reading state at `now_ms`. While `watching` is true, always returns
+    /// `PowerState::Pending` so in-flight moves never trigger false missing-power drops.
+    pub fn sample(&self, now_ms: u64, watching: bool) -> PowerState {
+        if watching {
+            return PowerState::Pending;
+        }
+        let is_fresh = |i: usize| {
+            self.mw[i] > 0
+                && self.ms[i] != NEVER
+                && now_ms.saturating_sub(self.ms[i]) <= POWER_FRESH_MS
+        };
+        if is_fresh(0) {
+            let latest_mw = self.mw[0];
+            let max2_mw = if is_fresh(1) {
+                latest_mw.max(self.mw[1])
+            } else {
+                latest_mw
+            };
+            PowerState::Fresh { latest_mw, max2_mw }
+        } else if self.grace_until_ms != 0 && now_ms <= self.grace_until_ms {
+            PowerState::Pending
+        } else {
+            PowerState::Unavailable
+        }
+    }
+}
+
+/// Rung bounds and profile selector for `SoftCeiling::reading_with` (stock divergence SD-94).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SoftConfig {
+    pub soft_start: usize,
+    pub power_floor: usize,
+    pub mid_rung: usize,
+    pub soft_min: usize,
+    pub passive: bool,
+}
+
+impl SoftConfig {
+    pub const fn standard(soft_start: usize, soft_min: usize) -> Self {
+        Self {
+            soft_start,
+            power_floor: soft_min,
+            mid_rung: soft_min,
+            soft_min,
+            passive: false,
+        }
+    }
+}
 
 /// Returns `(soft_start, soft_min)` for the adaptive soft thermal tier (stock divergence SD-94).
 ///
@@ -89,6 +261,47 @@ pub fn soft_bounds(rungs: &[Rung], plan_top: usize, floor: usize) -> (usize, usi
     let cap = plan_top.max(floor);
     let start = super::gp100_app_clock::limit_rung(rungs, cap, Some(SOFT_START_MAX_KHZ)).max(floor);
     (start, floor)
+}
+
+/// Builds the `SoftConfig` for a card's ladder (stock divergence SD-94).
+///
+/// Non-passive cards and ladders with `soft_start <= 1` keep the standard S8 configuration.
+/// Passive cards extend `soft_min` down to rung `1` (reserving rung `0` strictly for hard
+/// emergency / idle) and choose `mid_rung` as the highest rung in `soft_min..=power_floor`
+/// at or below `PASSIVE_MID_MAX_KHZ` (`696.0 MHz`, rung `5` on `LADDER_07`).
+pub fn soft_config(
+    rungs: &[Rung],
+    plan_top: usize,
+    power_floor: usize,
+    passive: bool,
+) -> SoftConfig {
+    let (soft_start, std_min) = soft_bounds(rungs, plan_top, power_floor);
+    if !passive || power_floor == 0 || soft_start <= 1 {
+        return SoftConfig {
+            soft_start,
+            power_floor,
+            mid_rung: std_min,
+            soft_min: std_min,
+            passive: false,
+        };
+    }
+    let soft_min = 1.min(soft_start);
+    let hi = power_floor.min(soft_start);
+    let mid_rung = (soft_min..=hi)
+        .rev()
+        .find(|&idx| {
+            rungs
+                .get(idx)
+                .is_some_and(|r| r.clocks[0] <= PASSIVE_MID_MAX_KHZ)
+        })
+        .unwrap_or(soft_min);
+    SoftConfig {
+        soft_start,
+        power_floor,
+        mid_rung,
+        soft_min,
+        passive: true,
+    }
 }
 
 /// The threshold in force from the module parameter (`gp100_thermal_c`): a value from
@@ -270,8 +483,14 @@ pub struct SoftCeiling {
     step_hot: u8,
     fast_hot: u8,
     peak: u8,
+    /// Previous valid temperature reading (`0` = none) for passive rising detection.
+    prev_c: u8,
+    /// Sample count in the active passive step-up power window.
+    step_up_pwr_count: u8,
     /// Active ceiling rung (`NONE` when disengaged).
     ceiling: u16,
+    /// Sum of power readings (mW) in the active passive step-up window.
+    step_up_pwr_sum_mw: u32,
     /// When it engaged, since when every reading allowed full release, and since when every
     /// settled reading allowed stepping up (`NEVER`: not).
     engaged_ms: u64,
@@ -288,7 +507,10 @@ impl SoftCeiling {
             step_hot: 0,
             fast_hot: 0,
             peak: 0,
+            prev_c: 0,
+            step_up_pwr_count: 0,
             ceiling: NONE,
+            step_up_pwr_sum_mw: 0,
             engaged_ms: NEVER,
             cool_ms: NEVER,
             step_up_ms: NEVER,
@@ -296,7 +518,16 @@ impl SoftCeiling {
     }
 
     pub const fn threshold(&self) -> u32 {
-        (self.hard_threshold as u32).saturating_sub(SOFT_BELOW_C)
+        self.threshold_for(false)
+    }
+
+    pub const fn threshold_for(&self, passive: bool) -> u32 {
+        let below = if passive {
+            PASSIVE_ENGAGE_BELOW_C
+        } else {
+            SOFT_BELOW_C
+        };
+        (self.hard_threshold as u32).saturating_sub(below)
     }
 
     pub const fn engaged(&self) -> bool {
@@ -312,9 +543,65 @@ impl SoftCeiling {
         self.ceiling().map_or(ceiling, |own| ceiling.min(own))
     }
 
-    /// One reading at `now_ms` (None: not a temperature), evaluated after the hard `Ceiling`
-    /// so `hard_engaged` reflects the current tick. `settled` must be true only once the GPU has
-    /// arrived at or below the active soft ceiling with no move in flight.
+    #[inline]
+    fn reset_step_up_power(&mut self) {
+        self.step_up_pwr_sum_mw = 0;
+        self.step_up_pwr_count = 0;
+    }
+
+    #[inline]
+    fn reset_counters(&mut self) {
+        self.hot = 0;
+        self.step_hot = 0;
+        self.fast_hot = 0;
+        self.prev_c = 0;
+        self.cool_ms = NEVER;
+        self.step_up_ms = NEVER;
+        self.reset_step_up_power();
+    }
+
+    fn engage(&mut self, celsius: u32, rung: usize, now_ms: u64) -> SoftDecision {
+        self.ceiling = compact(rung);
+        self.hot = 0;
+        self.step_hot = 0;
+        self.fast_hot = 0;
+        self.engaged_ms = now_ms;
+        self.cool_ms = NEVER;
+        self.step_up_ms = NEVER;
+        self.reset_step_up_power();
+        self.peak = celsius.min(255) as u8;
+        SoftDecision::Engaged { celsius, rung }
+    }
+
+    fn step_to(&mut self, celsius: u32, from: usize, to: usize) -> SoftDecision {
+        self.ceiling = compact(to);
+        self.step_hot = 0;
+        self.fast_hot = 0;
+        self.step_up_ms = NEVER;
+        self.reset_step_up_power();
+        SoftDecision::Stepped { celsius, from, to }
+    }
+
+    fn release(&mut self, celsius: u32, now_ms: u64) -> SoftDecision {
+        let decision = SoftDecision::Released {
+            celsius,
+            peak: u32::from(self.peak),
+            ms: now_ms.saturating_sub(self.engaged_ms),
+        };
+        self.ceiling = NONE;
+        self.hot = 0;
+        self.step_hot = 0;
+        self.fast_hot = 0;
+        self.cool_ms = NEVER;
+        self.engaged_ms = NEVER;
+        self.step_up_ms = NEVER;
+        self.reset_step_up_power();
+        decision
+    }
+
+    /// One standard-profile reading at `now_ms` (None: not a temperature), evaluated after the
+    /// hard `Ceiling` so `hard_engaged` reflects the current tick. `settled` must be true only
+    /// once the GPU has arrived at or below the active soft ceiling with no move in flight.
     pub fn reading(
         &mut self,
         celsius: Option<u32>,
@@ -324,7 +611,31 @@ impl SoftCeiling {
         soft_min: usize,
         now_ms: u64,
     ) -> SoftDecision {
-        let soft_min = soft_min.min(soft_start);
+        self.reading_with(
+            celsius,
+            hard_engaged,
+            settled,
+            0,
+            PowerState::Unavailable,
+            SoftConfig::standard(soft_start, soft_min),
+            now_ms,
+        )
+    }
+
+    /// One reading at `now_ms` using either the standard (`!config.passive`) or power-aware
+    /// passive (`config.passive`) soft thermal profile (stock divergence SD-94).
+    #[allow(clippy::too_many_arguments)]
+    pub fn reading_with(
+        &mut self,
+        celsius: Option<u32>,
+        hard_engaged: bool,
+        settled: bool,
+        current_rung: usize,
+        power: PowerState,
+        config: SoftConfig,
+        now_ms: u64,
+    ) -> SoftDecision {
+        let soft_start = config.soft_start;
         if hard_engaged {
             if !self.engaged() {
                 self.ceiling = compact(soft_start);
@@ -336,21 +647,33 @@ impl SoftCeiling {
                     self.peak = self.peak.max(c.min(255) as u8);
                 }
             }
-            self.hot = 0;
-            self.step_hot = 0;
-            self.fast_hot = 0;
-            self.cool_ms = NEVER;
-            self.step_up_ms = NEVER;
+            self.reset_counters();
             return SoftDecision::None;
         }
         let Some(celsius) = celsius else {
-            self.hot = 0;
-            self.step_hot = 0;
-            self.fast_hot = 0;
-            self.cool_ms = NEVER;
-            self.step_up_ms = NEVER;
+            self.reset_counters();
             return SoftDecision::None;
         };
+        if config.passive {
+            return self.reading_passive(celsius, settled, current_rung, power, config, now_ms);
+        }
+        self.reading_standard(
+            celsius,
+            settled,
+            soft_start,
+            config.soft_min.min(soft_start),
+            now_ms,
+        )
+    }
+
+    fn reading_standard(
+        &mut self,
+        celsius: u32,
+        settled: bool,
+        soft_start: usize,
+        soft_min: usize,
+        now_ms: u64,
+    ) -> SoftDecision {
         let soft_thresh = self.threshold();
         if !self.engaged() {
             if celsius < soft_thresh {
@@ -361,18 +684,7 @@ impl SoftCeiling {
             if self.hot < TRIP_READINGS {
                 return SoftDecision::None;
             }
-            self.ceiling = compact(soft_start);
-            self.hot = 0;
-            self.step_hot = 0;
-            self.fast_hot = 0;
-            self.engaged_ms = now_ms;
-            self.cool_ms = NEVER;
-            self.step_up_ms = NEVER;
-            self.peak = celsius.min(255) as u8;
-            return SoftDecision::Engaged {
-                celsius,
-                rung: soft_start,
-            };
+            return self.engage(celsius, soft_start, now_ms);
         }
         let cur = usize::from(self.ceiling);
         self.peak = self.peak.max(celsius.min(255) as u8);
@@ -383,19 +695,7 @@ impl SoftCeiling {
                 self.cool_ms = now_ms;
             }
             if now_ms.saturating_sub(self.cool_ms) >= RELEASE_MS {
-                let decision = SoftDecision::Released {
-                    celsius,
-                    peak: u32::from(self.peak),
-                    ms: now_ms.saturating_sub(self.engaged_ms),
-                };
-                self.ceiling = NONE;
-                self.hot = 0;
-                self.step_hot = 0;
-                self.fast_hot = 0;
-                self.cool_ms = NEVER;
-                self.engaged_ms = NEVER;
-                self.step_up_ms = NEVER;
-                return decision;
+                return self.release(celsius, now_ms);
             }
         } else {
             self.cool_ms = NEVER;
@@ -419,15 +719,7 @@ impl SoftCeiling {
                 }
                 if self.step_hot >= SOFT_STEP_DOWN_S || self.fast_hot >= TRIP_READINGS {
                     let next = cur.saturating_sub(SOFT_STEP_RUNGS).max(soft_min);
-                    self.ceiling = compact(next);
-                    self.step_hot = 0;
-                    self.fast_hot = 0;
-                    self.step_up_ms = NEVER;
-                    return SoftDecision::Stepped {
-                        celsius,
-                        from: cur,
-                        to: next,
-                    };
+                    return self.step_to(celsius, cur, next);
                 }
             }
         } else {
@@ -457,6 +749,186 @@ impl SoftCeiling {
             self.step_up_ms = NEVER;
         }
         SoftDecision::None
+    }
+
+    fn reading_passive(
+        &mut self,
+        celsius: u32,
+        settled: bool,
+        current_rung: usize,
+        power: PowerState,
+        config: SoftConfig,
+        now_ms: u64,
+    ) -> SoftDecision {
+        let rising = self.prev_c != 0 && celsius > u32::from(self.prev_c);
+        self.prev_c = celsius.min(255) as u8;
+        let hard = u32::from(self.hard_threshold);
+        let soft_start = config.soft_start;
+        let soft_min = config.soft_min.min(soft_start);
+        let power_floor = config.power_floor.min(soft_start);
+        let mid_rung = config.mid_rung.max(soft_min).min(soft_start);
+        // Two-hop voltage safety guard: never ask for a rung below `power_floor` while still
+        // above `soft_start`, so ClockFirst drops first land on the flat 700/706.25 mV plateau.
+        let safe_floor = if current_rung > soft_start {
+            power_floor
+        } else {
+            soft_min
+        };
+        let (latest_mw, max2_mw) = match power {
+            PowerState::Fresh { latest_mw, max2_mw } => (Some(latest_mw), Some(max2_mw)),
+            PowerState::Pending | PowerState::Unavailable => (None, None),
+        };
+        let mut fast_target: Option<usize> = None;
+        let mut consider = |rung: usize| {
+            let clamped = rung.max(safe_floor).min(soft_start);
+            fast_target = Some(fast_target.map_or(clamped, |cur| cur.min(clamped)));
+        };
+        if celsius >= hard.saturating_sub(PASSIVE_FAST_FLOOR_BELOW_C) {
+            consider(soft_min);
+        }
+        if celsius >= hard.saturating_sub(PASSIVE_FAST_MIN_BELOW_C)
+            && (matches!(power, PowerState::Unavailable)
+                || matches!(power, PowerState::Fresh { max2_mw, .. } if max2_mw >= PASSIVE_FAST_MIN_MW))
+        {
+            consider(soft_min);
+        }
+        if celsius >= hard.saturating_sub(PASSIVE_FAST_MID_BELOW_C) {
+            consider(mid_rung);
+        }
+        if celsius >= hard.saturating_sub(PASSIVE_FAST_BOOST_BELOW_C)
+            && matches!(power, PowerState::Fresh { max2_mw, .. } if max2_mw >= PASSIVE_FAST_BOOST_MW)
+        {
+            consider(power_floor);
+        }
+        if !self.engaged() {
+            if let Some(target) = fast_target {
+                return self.engage(celsius, target, now_ms);
+            }
+            if celsius < hard.saturating_sub(PASSIVE_ENGAGE_BELOW_C) {
+                self.hot = 0;
+                return SoftDecision::None;
+            }
+            self.hot = self.hot.saturating_add(1);
+            if self.hot < PASSIVE_ENGAGE_READINGS {
+                return SoftDecision::None;
+            }
+            return self.engage(celsius, soft_start, now_ms);
+        }
+        let cur = usize::from(self.ceiling);
+        self.peak = self.peak.max(celsius.min(255) as u8);
+        if celsius.saturating_add(PASSIVE_RELEASE_BELOW_C) <= hard {
+            if self.cool_ms == NEVER {
+                self.cool_ms = now_ms;
+            }
+            if now_ms.saturating_sub(self.cool_ms) >= RELEASE_MS {
+                return self.release(celsius, now_ms);
+            }
+        } else {
+            self.cool_ms = NEVER;
+        }
+        // Fast step-down runs even while `!settled` so hot decode->prefill spikes jump straight
+        // to the safe floor instead of waiting for an in-flight move to finish.
+        if let Some(target) = fast_target {
+            if target < cur {
+                return self.step_to(celsius, cur, target);
+            }
+        }
+        if cur > safe_floor && settled {
+            let step_down_c = hard.saturating_sub(PASSIVE_STEP_DOWN_BELOW_C);
+            let hot_or_heavy = rising
+                || latest_mw.is_some_and(|mw| mw >= PASSIVE_STEP_DOWN_MW)
+                || max2_mw.is_some_and(|mw| mw >= PASSIVE_STEP_DOWN_MW);
+            if celsius >= step_down_c && hot_or_heavy {
+                self.step_hot = self.step_hot.saturating_add(1);
+                if self.step_hot >= PASSIVE_STEP_DOWN_READINGS {
+                    let next = cur.saturating_sub(SOFT_STEP_RUNGS).max(safe_floor);
+                    return self.step_to(celsius, cur, next);
+                }
+            } else {
+                self.step_hot = 0;
+            }
+        } else {
+            self.step_hot = 0;
+        }
+        if cur < soft_start {
+            let warm_up_c = hard.saturating_sub(PASSIVE_STEP_UP_WARM_BELOW_C);
+            let step_up_mw = match power {
+                PowerState::Fresh { latest_mw: mw, .. }
+                    if settled
+                        && !rising
+                        && self.step_hot == 0
+                        && fast_target.is_none()
+                        && celsius <= warm_up_c
+                        && mw < PASSIVE_STEP_DOWN_MW =>
+                {
+                    Some(mw)
+                }
+                _ => None,
+            };
+            if let Some(mw) = step_up_mw {
+                if self.step_up_ms == NEVER {
+                    self.step_up_ms = now_ms;
+                }
+                self.step_up_pwr_sum_mw = self.step_up_pwr_sum_mw.saturating_add(mw);
+                self.step_up_pwr_count = self.step_up_pwr_count.saturating_add(1);
+                if now_ms.saturating_sub(self.step_up_ms) >= PASSIVE_STEP_UP_MS
+                    && self.step_up_pwr_count >= PASSIVE_STEP_UP_SAMPLES
+                {
+                    let mean_mw = self.step_up_pwr_sum_mw / u32::from(self.step_up_pwr_count);
+                    let next = if celsius <= hard.saturating_sub(PASSIVE_STEP_UP_COOL_BELOW_C)
+                        && mean_mw <= PASSIVE_STEP_UP_COOL_MW
+                    {
+                        cur.saturating_add(PASSIVE_STEP_UP_FAST_RUNGS)
+                            .min(soft_start)
+                    } else if mean_mw <= PASSIVE_STEP_UP_WARM_MW {
+                        cur.saturating_add(SOFT_STEP_RUNGS).min(soft_start)
+                    } else {
+                        // Drop stale high-watt prefill samples so decode recovery restarts cleanly.
+                        self.step_up_ms = now_ms;
+                        self.step_up_pwr_sum_mw = mw;
+                        self.step_up_pwr_count = 1;
+                        return SoftDecision::None;
+                    };
+                    self.step_up_ms = NEVER;
+                    self.reset_step_up_power();
+                    if next > cur {
+                        self.ceiling = compact(next);
+                        self.step_hot = 0;
+                        return SoftDecision::Stepped {
+                            celsius,
+                            from: cur,
+                            to: next,
+                        };
+                    }
+                }
+            } else {
+                self.step_up_ms = NEVER;
+                self.reset_step_up_power();
+            }
+        } else {
+            self.step_up_ms = NEVER;
+            self.reset_step_up_power();
+        }
+        SoftDecision::None
+    }
+}
+
+/// Two-hop voltage safety guard at move-command time (stock divergence SD-94): when a
+/// non-idle, non-emergency move on a passive card starts above `soft_start`, clamp targets below
+/// `power_floor` to `power_floor` so high-voltage drops first land on the flat 700/706.25 mV
+/// plateau before moving below 797 MHz.
+pub const fn clamp_passive_move(
+    from: usize,
+    to: usize,
+    idle: bool,
+    emergency: bool,
+    config: SoftConfig,
+) -> usize {
+    if !idle && !emergency && config.passive && from > config.soft_start && to < config.power_floor
+    {
+        config.power_floor
+    } else {
+        to
     }
 }
 

@@ -2430,6 +2430,7 @@ impl Gp100Hold<'_, '_> {
     pub(crate) fn power(&mut self, cap_mw: Option<u32>) -> Option<u32> {
         let (telemetry, for_cap) = self.board_power();
         if self.holding() {
+            self.rtos.record_power(for_cap);
             self.rtos.cap_tick(cap_mw, for_cap);
         }
         telemetry

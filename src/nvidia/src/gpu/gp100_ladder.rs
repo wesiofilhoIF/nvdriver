@@ -2773,6 +2773,41 @@ mod bus01_02_ladders {
             let (r29_up, ord) = stock.check_limit_jump(28, 29, 29, &r28_up, cap2).unwrap();
             assert_eq!(ord, Order::VoltageFirst);
             assert_eq!(r29_up, stage2);
+
+            // Two-hop passive soft thermal safety jumps on LADDER_07 at PLAN_MARGIN_STEPS:
+            // 29 -> 9 (ClockFirst down to the flat 700/706.25 mV plateau), then 16 -> 1, 9 -> 1,
+            // 9 -> 5 (ClockFirst at constant voltage), and 1 -> 5 -> 9 -> 16 -> 29 (VoltageFirst).
+            assert_eq!(stock.margin_uv, PLAN_MARGIN_STEPS * STEP_UV);
+            let plateau = [700_000, 706_250];
+            let (r9_from_29, ord) = stock.check_limit_jump(29, 9, 29, &stage2, cap2).unwrap();
+            assert_eq!(ord, Order::ClockFirst);
+            assert_eq!(r9_from_29.rails.map(|r| r.target_uv), plateau);
+            let (r16, ord) = stock
+                .check_limit_jump(9, 16, 29, &r9_from_29, cap2)
+                .unwrap();
+            assert_eq!(ord, Order::VoltageFirst);
+            assert_eq!(r16.rails.map(|r| r.target_uv), plateau);
+            let (r1_from_16, ord) = stock.check_limit_jump(16, 1, 16, &r16, cap2).unwrap();
+            assert_eq!(ord, Order::ClockFirst);
+            assert_eq!(r1_from_16.rails.map(|r| r.target_uv), plateau);
+            let (r1_from_9, ord) = stock.check_limit_jump(9, 1, 9, &r9_from_29, cap2).unwrap();
+            assert_eq!(ord, Order::ClockFirst);
+            assert_eq!(r1_from_9, r1_from_16);
+            let (r5_from_9, ord) = stock.check_limit_jump(9, 5, 9, &r9_from_29, cap2).unwrap();
+            assert_eq!(ord, Order::ClockFirst);
+            assert_eq!(r5_from_9.rails.map(|r| r.target_uv), plateau);
+            let (r5_up, ord) = stock.check_limit_jump(1, 5, 29, &r1_from_9, cap2).unwrap();
+            assert_eq!(ord, Order::VoltageFirst);
+            assert_eq!(r5_up, r5_from_9);
+            let (r9_up, ord) = stock.check_limit_jump(5, 9, 29, &r5_up, cap2).unwrap();
+            assert_eq!(ord, Order::VoltageFirst);
+            assert_eq!(r9_up, r9_from_29);
+            let (r16_up, ord) = stock.check_limit_jump(9, 16, 29, &r9_up, cap2).unwrap();
+            assert_eq!(ord, Order::VoltageFirst);
+            assert_eq!(r16_up, r16);
+            let (r29_from_16, ord) = stock.check_limit_jump(16, 29, 29, &r16_up, cap2).unwrap();
+            assert_eq!(ord, Order::VoltageFirst);
+            assert_eq!(r29_from_16, stage2);
         }
 
         // Power-cap floor (rung 9 = 797.0 MHz) and step-down governor on 30-rung LADDER_07.

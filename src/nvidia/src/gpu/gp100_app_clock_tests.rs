@@ -751,3 +751,51 @@ fn hold_end_faults_only_clears_on_teardown_or_verified_floor_descent() {
     assert!(!hold_end_faults(false, true, Some(0), 16));
     assert!(!hold_end_faults(false, true, Some(16), 16));
 }
+
+#[test]
+fn failed_up_floor_allows_low_rung_cooldown_on_passive_ladder_07() {
+    let plan = gp100_ladder::plan(0, 0x07, 0, 0, PlanTop::Stock).unwrap();
+    assert_eq!(floor_rung(plan.rungs), 9);
+
+    // A single miss on 1 -> 3 lowers to 2 (not floored with min_floor = 1) and lifts after
+    // COOLDOWN_MS.
+    let mut failures = UpFailures::NONE;
+    let t0 = 1_000_000u64;
+    assert_eq!(
+        failures.failed_up_floor(&plan, 1, 3, 1, t0),
+        AfterUpFailure::Lowered(2)
+    );
+    assert!(!failures.stopped());
+    assert_eq!(failures.expire(t0 + COOLDOWN_MS - 1), None);
+    assert_eq!(failures.expire(t0 + COOLDOWN_MS), Some(2));
+    assert_eq!(failures.failures(), 1);
+
+    // A second miss on 5 -> 9 lowers to 8 and still lifts after COOLDOWN_MS.
+    let t1 = t0 + COOLDOWN_MS + 1_000;
+    assert_eq!(
+        failures.failed_up_floor(&plan, 5, 9, 1, t1),
+        AfterUpFailure::Lowered(8)
+    );
+    assert!(!failures.stopped());
+    assert_eq!(failures.expire(t1 + COOLDOWN_MS), Some(8));
+    assert_eq!(failures.failures(), 2);
+
+    // Three consecutive misses still stop permanently (MAX_UP_FAILURES).
+    let t2 = t1 + COOLDOWN_MS + 1_000;
+    assert_eq!(
+        failures.failed_up_floor(&plan, 1, 3, 1, t2),
+        AfterUpFailure::Stopped
+    );
+    assert!(failures.stopped());
+    assert_eq!(failures.expire(t2 + 10 * COOLDOWN_MS), None);
+
+    // Falling below min_floor = 1 (a 0 -> 1 miss) sets floored and stops immediately.
+    let mut floored = UpFailures::NONE;
+    assert_eq!(
+        floored.failed_up_floor(&plan, 0, 1, 1, t0),
+        AfterUpFailure::Stopped
+    );
+    assert!(floored.stopped());
+    assert_eq!(floored.failures(), 1);
+    assert_eq!(floored.expire(t0 + 10 * COOLDOWN_MS), None);
+}

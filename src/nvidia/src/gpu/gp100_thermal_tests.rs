@@ -697,6 +697,36 @@ fn effective_ceilings_never_turns_soft_step_into_emergency_on_ladder_07() {
         soft_min,
     );
     assert_eq!(soft_9.ceiling(), Some(9));
+    let cfg07 = passive_cfg_07();
+    let mut soft_5 = SoftCeiling::new(80);
+    engage_passive(&mut soft_5, cfg07);
+    assert_eq!(
+        soft_5.reading_with(
+            Some(78),
+            false,
+            false,
+            16,
+            PowerState::Pending,
+            cfg07,
+            2_000
+        ),
+        SoftDecision::Stepped {
+            celsius: 78,
+            from: 16,
+            to: 5,
+        }
+    );
+    assert_eq!(soft_5.ceiling(), Some(5));
+    let mut soft_1 = soft_5;
+    assert_eq!(
+        soft_1.reading_with(Some(79), false, false, 5, PowerState::Pending, cfg07, 3_000),
+        SoftDecision::Stepped {
+            celsius: 79,
+            from: 5,
+            to: 1,
+        }
+    );
+    assert_eq!(soft_1.ceiling(), Some(1));
     let hard_off = Ceiling::new(80);
     let mut hard_on = Ceiling::new(80);
     run(&mut hard_on, 0, &[Some(80); 3]);
@@ -713,11 +743,11 @@ fn effective_ceilings_never_turns_soft_step_into_emergency_on_ladder_07() {
     assert!(!is_safety_reduction(27, lowered, safety_ceiling));
 
     // Exhaustive check across LADDER_07 (0..=29), every governor ceiling (None / 9..=29 / 0),
-    // soft states (off, 16, 9), and hard states (off, on).
+    // soft states (off, 16, 9, 5, 1), and hard states (off, on).
     for from in 0..=plan_ceiling {
         for gov_ceiling in core::iter::once(None).chain((0..=plan_ceiling).map(Some)) {
             let gov_applied = gov_ceiling.map_or(plan_ceiling, |c| plan_ceiling.min(c));
-            for soft in [&soft_off, &soft_16, &soft_9] {
+            for soft in [&soft_off, &soft_16, &soft_9, &soft_5, &soft_1] {
                 for hard in [&hard_off, &hard_on] {
                     let (lowered, safety_ceiling) =
                         effective_ceilings(gov_applied, gov_applied, from, hard_floor, soft, hard);
@@ -742,4 +772,1026 @@ fn effective_ceilings_never_turns_soft_step_into_emergency_on_ladder_07() {
             }
         }
     }
+}
+
+fn passive_cfg_07() -> SoftConfig {
+    use crate::gpu::gp100_app_clock::floor_rung;
+    use crate::gpu::gp100_ladder::{self, PlanTop};
+
+    let plan = gp100_ladder::plan(0, 0x07, 0, 0, PlanTop::Stock).unwrap();
+    let floor = floor_rung(plan.rungs);
+    soft_config(plan.rungs, plan.top, floor, true)
+}
+
+fn pwr(latest_mw: u32) -> PowerState {
+    PowerState::Fresh {
+        latest_mw,
+        max2_mw: latest_mw,
+    }
+}
+
+fn engage_passive(soft: &mut SoftCeiling, cfg: SoftConfig) {
+    assert_eq!(
+        soft.reading_with(Some(72), false, true, 29, pwr(85_000), cfg, 0),
+        SoftDecision::None
+    );
+    assert_eq!(
+        soft.reading_with(Some(72), false, true, 29, pwr(85_000), cfg, 1_000),
+        SoftDecision::Engaged {
+            celsius: 72,
+            rung: 16
+        }
+    );
+}
+
+#[test]
+fn recent_power_tracks_two_fresh_positive_readings_and_stays_small() {
+    assert!(core::mem::size_of::<RecentPower>() <= 64);
+    assert!(core::mem::size_of::<SoftCeiling>() <= 64);
+
+    let mut recent = RecentPower::NEW;
+    assert_eq!(recent.sample(0, false), PowerState::Unavailable);
+    assert_eq!(recent.sample(u64::MAX, false), PowerState::Unavailable);
+
+    // Invalid readings do not populate or refresh timestamps.
+    recent.record(None, 1_000);
+    recent.record(Some(0), 2_000);
+    assert_eq!(recent.sample(2_000, false), PowerState::Unavailable);
+
+    recent.record(Some(132_000), 1_000);
+    assert_eq!(
+        recent.sample(1_000, false),
+        PowerState::Fresh {
+            latest_mw: 132_000,
+            max2_mw: 132_000,
+        }
+    );
+    recent.record(Some(91_000), 2_000);
+    assert_eq!(
+        recent.sample(3_000, false),
+        PowerState::Fresh {
+            latest_mw: 91_000,
+            max2_mw: 132_000,
+        }
+    );
+    // None and 0 keep existing entries and timestamps untouched.
+    recent.record(None, 3_500);
+    recent.record(Some(0), 3_800);
+    assert_eq!(
+        recent.sample(4_000, false),
+        PowerState::Fresh {
+            latest_mw: 91_000,
+            max2_mw: 132_000,
+        }
+    );
+    // At 4_001 ms the 132 W sample (recorded at 1_000 ms) has expired while 91 W stays fresh.
+    assert_eq!(
+        recent.sample(4_001, false),
+        PowerState::Fresh {
+            latest_mw: 91_000,
+            max2_mw: 91_000,
+        }
+    );
+    // At 5_001 ms both entries have expired.
+    assert_eq!(recent.sample(5_001, false), PowerState::Unavailable);
+}
+
+#[test]
+fn recent_power_move_grace_prevents_stale_leak_and_false_unavailable() {
+    let mut recent = RecentPower::NEW;
+    recent.record(Some(248_000), 1_000);
+    recent.record(Some(132_000), 2_000);
+    assert_eq!(
+        recent.sample(2_000, false),
+        PowerState::Fresh {
+            latest_mw: 132_000,
+            max2_mw: 248_000,
+        }
+    );
+
+    // Entering watch clears pre-move readings and returns Pending even past POWER_FRESH_MS.
+    recent.begin_move();
+    assert_eq!(recent.sample(2_000, true), PowerState::Pending);
+    assert_eq!(
+        recent.sample(2_000 + POWER_FRESH_MS + 1_000, true),
+        PowerState::Pending
+    );
+    // Pre-move samples cannot leak even if queried with watching = false.
+    assert_eq!(recent.sample(2_000, false), PowerState::Unavailable);
+
+    // Finishing the move opens POST_MOVE_GRACE_MS (2 s) before falling back to Unavailable.
+    recent.end_move(10_000);
+    assert_eq!(recent.sample(10_000, false), PowerState::Pending);
+    assert_eq!(
+        recent.sample(10_000 + POST_MOVE_GRACE_MS, false),
+        PowerState::Pending
+    );
+    assert_eq!(
+        recent.sample(10_000 + POST_MOVE_GRACE_MS + 1, false),
+        PowerState::Unavailable
+    );
+
+    // Invalid readings during grace neither populate nor extend grace.
+    recent.end_move(20_000);
+    recent.record(None, 20_500);
+    recent.record(Some(0), 20_600);
+    assert_eq!(recent.sample(21_000, false), PowerState::Pending);
+    assert_eq!(
+        recent.sample(20_000 + POST_MOVE_GRACE_MS + 1, false),
+        PowerState::Unavailable
+    );
+
+    // A valid post-move reading replaces grace with Fresh and expires at POWER_FRESH_MS.
+    recent.end_move(30_000);
+    recent.record(Some(72_000), 30_500);
+    assert_eq!(
+        recent.sample(30_500, false),
+        PowerState::Fresh {
+            latest_mw: 72_000,
+            max2_mw: 72_000,
+        }
+    );
+    assert_eq!(
+        recent.sample(30_500 + POWER_FRESH_MS + 1, false),
+        PowerState::Unavailable
+    );
+
+    // Saturating end_move near u64::MAX never overflows.
+    recent.end_move(u64::MAX);
+    assert_eq!(recent.sample(u64::MAX, false), PowerState::Pending);
+}
+
+#[test]
+fn soft_config_enables_passive_only_for_card_07_and_preserves_other_ladders() {
+    use crate::gpu::gp100_app_clock::floor_rung;
+    use crate::gpu::gp100_ladder::{self, PlanTop};
+
+    assert!(passive_soft_card(0, 0x07, 0, 0));
+    for bus in [0x01, 0x02, 0x03, 0x09, 0x0a] {
+        assert!(!passive_soft_card(0, bus, 0, 0));
+    }
+    assert!(!passive_soft_card(1, 0x07, 0, 0));
+    assert!(!passive_soft_card(0, 0x07, 1, 0));
+    assert!(!passive_soft_card(0, 0x07, 0, 1));
+
+    let cfg07 = passive_cfg_07();
+    assert_eq!(
+        cfg07,
+        SoftConfig {
+            soft_start: 16,
+            power_floor: 9,
+            mid_rung: 5,
+            soft_min: 1,
+            passive: true,
+        }
+    );
+    assert_eq!(gp100_ladder::LADDER_07[1].clocks[0], 1_088_000);
+    assert_eq!(gp100_ladder::LADDER_07[5].clocks[0], PASSIVE_MID_MAX_KHZ);
+    assert_eq!(gp100_ladder::LADDER_07[9].clocks[0], 1_594_000);
+
+    // Non-passive calls on 0a/09 keep standard bounds verbatim.
+    for (bus, expect) in [
+        (
+            0x0a,
+            SoftConfig {
+                soft_start: 27,
+                power_floor: 15,
+                mid_rung: 15,
+                soft_min: 15,
+                passive: false,
+            },
+        ),
+        (
+            0x09,
+            SoftConfig {
+                soft_start: 24,
+                power_floor: 16,
+                mid_rung: 16,
+                soft_min: 16,
+                passive: false,
+            },
+        ),
+    ] {
+        let plan = gp100_ladder::plan(0, bus, 0, 0, PlanTop::Stock).unwrap();
+        let floor = floor_rung(plan.rungs);
+        assert_eq!(
+            soft_config(plan.rungs, plan.top, floor, passive_soft_card(0, bus, 0, 0)),
+            expect
+        );
+    }
+
+    // Sparse cards 01/02/03 stay non-passive even if `passive = true` is requested.
+    for bus in [0x01, 0x02, 0x03] {
+        let plan = gp100_ladder::plan(0, bus, 0, 0, PlanTop::StageOne).unwrap();
+        let floor = floor_rung(plan.rungs);
+        assert_eq!(
+            soft_config(plan.rungs, plan.top, floor, true),
+            SoftConfig {
+                soft_start: 1,
+                power_floor: 0,
+                mid_rung: 1,
+                soft_min: 1,
+                passive: false,
+            }
+        );
+    }
+
+    // Defensive guard: power_floor == 0 always disables passive mode even on a tall ladder.
+    assert!(!soft_config(&gp100_ladder::LADDER_07, 29, 0, true).passive);
+}
+
+#[test]
+fn passive_engage_threshold_and_two_hop_voltage_safety_clamp() {
+    let cfg = passive_cfg_07();
+    let mut soft = SoftCeiling::new(80);
+    assert_eq!(soft.threshold_for(false), 75);
+    assert_eq!(soft.threshold_for(true), 72);
+
+    // 71 C never engages; a single 72 C followed by 71 C resets; two consecutive 72 C engage at 16.
+    assert!(run_soft_passive(&mut soft, 0, &[Some(71); 5], 29, pwr(80_000), cfg).is_empty());
+    assert_eq!(
+        soft.reading_with(Some(72), false, true, 29, pwr(80_000), cfg, 5_000),
+        SoftDecision::None
+    );
+    assert_eq!(
+        soft.reading_with(Some(71), false, true, 29, pwr(80_000), cfg, 6_000),
+        SoftDecision::None
+    );
+    assert_eq!(
+        soft.reading_with(Some(72), false, true, 29, pwr(80_000), cfg, 7_000),
+        SoftDecision::None
+    );
+    assert_eq!(
+        soft.reading_with(Some(72), false, true, 29, pwr(80_000), cfg, 8_000),
+        SoftDecision::Engaged {
+            celsius: 72,
+            rung: 16
+        }
+    );
+
+    // From rung 29 (> soft_start = 16), a 77 C / 132 W spike must clamp the first hop to rung 9
+    // (never directly to rung 1) and hold rung 9 while still moving from 29 (`!settled`).
+    let mut soft = SoftCeiling::new(80);
+    assert_eq!(
+        soft.reading_with(Some(77), false, true, 29, pwr(132_000), cfg, 0),
+        SoftDecision::Engaged {
+            celsius: 77,
+            rung: 9
+        }
+    );
+    assert_eq!(
+        soft.reading_with(Some(77), false, false, 29, pwr(132_000), cfg, 1_000),
+        SoftDecision::None
+    );
+    assert_eq!(soft.ceiling(), Some(9));
+    // Once landed on rung 9 (<= soft_start = 16), the second hop immediately drops to rung 1.
+    assert_eq!(
+        soft.reading_with(Some(77), false, false, 9, pwr(132_000), cfg, 2_000),
+        SoftDecision::Stepped {
+            celsius: 77,
+            from: 9,
+            to: 1
+        }
+    );
+    assert_eq!(soft.ceiling(), Some(1));
+
+    // 74 C / 150 W fast-boost rule engages immediately at power_floor (rung 9).
+    let mut soft = SoftCeiling::new(80);
+    assert_eq!(
+        soft.reading_with(Some(74), false, true, 24, pwr(150_000), cfg, 0),
+        SoftDecision::Engaged {
+            celsius: 74,
+            rung: 9
+        }
+    );
+}
+
+#[test]
+fn passive_clamp_prevents_in_flight_up_move_direct_drop_to_rung_1() {
+    let cfg = passive_cfg_07();
+    let mut soft = SoftCeiling::new(80);
+    engage_passive(&mut soft, cfg);
+
+    // Exact in-flight 16 -> 29 race: while self.rung is still 16 and `!settled`, a hot spike
+    // lowers soft_thermal's ceiling to rung 1.
+    assert_eq!(
+        soft.reading_with(Some(76), false, false, 16, pwr(132_000), cfg, 2_000),
+        SoftDecision::Stepped {
+            celsius: 76,
+            from: 16,
+            to: 1,
+        }
+    );
+    assert_eq!(soft.ceiling(), Some(1));
+    // Once 16 -> 29 arrives, move-command clamp forces the first hop to power_floor (rung 9).
+    assert_eq!(clamp_passive_move(29, 1, false, false, cfg), 9);
+    // From rung 9 (<= soft_start = 16), the second hop proceeds directly to rung 1.
+    assert_eq!(clamp_passive_move(9, 1, false, false, cfg), 1);
+    assert_eq!(clamp_passive_move(16, 1, false, false, cfg), 1);
+    // Idle and emergency reductions to rung 0 are never clamped.
+    assert_eq!(clamp_passive_move(29, 0, true, false, cfg), 0);
+    assert_eq!(clamp_passive_move(29, 0, false, true, cfg), 0);
+    // Non-passive configs are untouched.
+    assert_eq!(
+        clamp_passive_move(29, 1, false, false, SoftConfig::standard(16, 9)),
+        1
+    );
+
+    // Same race triggered solely by temperature (79 C) while power is Pending.
+    let mut soft = SoftCeiling::new(80);
+    engage_passive(&mut soft, cfg);
+    assert_eq!(
+        soft.reading_with(Some(79), false, false, 16, PowerState::Pending, cfg, 2_000),
+        SoftDecision::Stepped {
+            celsius: 79,
+            from: 16,
+            to: 1,
+        }
+    );
+    assert_eq!(clamp_passive_move(29, 1, false, false, cfg), 9);
+}
+
+#[test]
+fn passive_fast_paths_run_unsettled_handle_decode_prefill_and_missing_power() {
+    let cfg = passive_cfg_07();
+
+    // Hot decode -> prefill replay at rung 9: 77 C / 91 W -> 78 C / 132 W jumps straight 9 -> 1
+    // in a single reading even when `!settled`.
+    let mut soft = SoftCeiling::new(80);
+    engage_passive(&mut soft, cfg);
+    assert_eq!(
+        soft.reading_with(Some(74), false, true, 16, pwr(150_000), cfg, 2_000),
+        SoftDecision::Stepped {
+            celsius: 74,
+            from: 16,
+            to: 9
+        }
+    );
+    assert_eq!(
+        soft.reading_with(Some(77), false, true, 9, pwr(91_000), cfg, 3_000),
+        SoftDecision::None
+    );
+    assert_eq!(
+        soft.reading_with(
+            Some(78),
+            false,
+            false,
+            9,
+            PowerState::Fresh {
+                latest_mw: 132_000,
+                max2_mw: 132_000,
+            },
+            cfg,
+            4_000
+        ),
+        SoftDecision::Stepped {
+            celsius: 78,
+            from: 9,
+            to: 1
+        }
+    );
+
+    // Unsettled fast-path backstops: 78 C regardless of low power -> mid_rung (5),
+    // 79 C regardless of low power -> soft_min (1).
+    let mut soft = SoftCeiling::new(80);
+    engage_passive(&mut soft, cfg);
+    assert_eq!(
+        soft.reading_with(Some(78), false, false, 16, pwr(91_000), cfg, 2_000),
+        SoftDecision::Stepped {
+            celsius: 78,
+            from: 16,
+            to: 5
+        }
+    );
+    assert_eq!(
+        soft.reading_with(Some(79), false, false, 5, pwr(80_000), cfg, 3_000),
+        SoftDecision::Stepped {
+            celsius: 79,
+            from: 5,
+            to: 1
+        }
+    );
+
+    // Unavailable power at 76 C fails safe to soft_min (1) when <= soft_start, or power_floor (9)
+    // when > soft_start.
+    let mut soft = SoftCeiling::new(80);
+    engage_passive(&mut soft, cfg);
+    assert_eq!(
+        soft.reading_with(
+            Some(76),
+            false,
+            false,
+            16,
+            PowerState::Unavailable,
+            cfg,
+            2_000
+        ),
+        SoftDecision::Stepped {
+            celsius: 76,
+            from: 16,
+            to: 1
+        }
+    );
+    let mut soft = SoftCeiling::new(80);
+    assert_eq!(
+        soft.reading_with(Some(76), false, false, 29, PowerState::Unavailable, cfg, 0),
+        SoftDecision::Engaged {
+            celsius: 76,
+            rung: 9
+        }
+    );
+}
+
+#[test]
+fn passive_pending_keeps_temp_rules_active_without_false_76c_drop() {
+    let cfg = passive_cfg_07();
+    let mut soft = SoftCeiling::new(80);
+
+    // 72 C x2 engage works while Pending.
+    assert_eq!(
+        soft.reading_with(Some(72), false, false, 29, PowerState::Pending, cfg, 0),
+        SoftDecision::None
+    );
+    assert_eq!(
+        soft.reading_with(Some(72), false, false, 29, PowerState::Pending, cfg, 1_000),
+        SoftDecision::Engaged {
+            celsius: 72,
+            rung: 16,
+        }
+    );
+
+    // Power-gated rules wait while Pending: neither 74 C nor 76 C fires.
+    assert_eq!(
+        soft.reading_with(Some(74), false, false, 16, PowerState::Pending, cfg, 2_000),
+        SoftDecision::None
+    );
+    assert_eq!(
+        soft.reading_with(Some(76), false, false, 16, PowerState::Pending, cfg, 3_000),
+        SoftDecision::None
+    );
+    assert_eq!(soft.ceiling(), Some(16));
+
+    // 75 C rising (75 -> 76 -> 77) steps down by 2 even while Pending.
+    assert_eq!(
+        soft.reading_with(Some(75), false, true, 16, PowerState::Pending, cfg, 4_000),
+        SoftDecision::None
+    );
+    assert_eq!(
+        soft.reading_with(Some(76), false, true, 16, PowerState::Pending, cfg, 5_000),
+        SoftDecision::None
+    );
+    assert_eq!(
+        soft.reading_with(Some(77), false, true, 16, PowerState::Pending, cfg, 6_000),
+        SoftDecision::Stepped {
+            celsius: 77,
+            from: 16,
+            to: 14,
+        }
+    );
+
+    // 78 C -> mid_rung (5) and 79 C -> soft_min (1) fire immediately while Pending.
+    assert_eq!(
+        soft.reading_with(Some(78), false, false, 14, PowerState::Pending, cfg, 7_000),
+        SoftDecision::Stepped {
+            celsius: 78,
+            from: 14,
+            to: 5,
+        }
+    );
+    assert_eq!(
+        soft.reading_with(Some(79), false, false, 5, PowerState::Pending, cfg, 8_000),
+        SoftDecision::Stepped {
+            celsius: 79,
+            from: 5,
+            to: 1,
+        }
+    );
+
+    // 70 C for 30 s releases even while Pending.
+    assert!(run_soft_passive(
+        &mut soft,
+        9_000,
+        &[Some(70); 30],
+        1,
+        PowerState::Pending,
+        cfg
+    )
+    .is_empty());
+    assert_eq!(
+        soft.reading_with(Some(70), false, true, 1, PowerState::Pending, cfg, 39_000),
+        SoftDecision::Released {
+            celsius: 70,
+            peak: 79,
+            ms: 38_000,
+        }
+    );
+}
+
+#[test]
+fn passive_normal_step_down_and_flat_decode_hold() {
+    let cfg = passive_cfg_07();
+    let mut soft = SoftCeiling::new(80);
+    engage_passive(&mut soft, cfg);
+
+    // Normal 75 C / 95 W step-down is paused while `!settled`.
+    assert_eq!(
+        soft.reading_with(Some(75), false, false, 16, pwr(95_000), cfg, 2_000),
+        SoftDecision::None
+    );
+    assert_eq!(
+        soft.reading_with(Some(75), false, false, 16, pwr(95_000), cfg, 3_000),
+        SoftDecision::None
+    );
+    // Two settled readings at 75 C with >= 95 W step down 16 -> 14.
+    assert_eq!(
+        soft.reading_with(Some(75), false, true, 16, pwr(95_000), cfg, 4_000),
+        SoftDecision::None
+    );
+    assert_eq!(
+        soft.reading_with(Some(75), false, true, 16, pwr(95_000), cfg, 5_000),
+        SoftDecision::Stepped {
+            celsius: 75,
+            from: 16,
+            to: 14
+        }
+    );
+
+    // Rising temperature alone (>= 75 C) for 2 settled readings also steps down 14 -> 12.
+    assert_eq!(
+        soft.reading_with(Some(76), false, true, 14, pwr(91_000), cfg, 6_000),
+        SoftDecision::None
+    );
+    assert_eq!(
+        soft.reading_with(Some(77), false, true, 14, pwr(91_000), cfg, 7_000),
+        SoftDecision::Stepped {
+            celsius: 77,
+            from: 14,
+            to: 12
+        }
+    );
+
+    // Flat 77 C / 91 W holds cleanly without stepping down or up.
+    for i in 0..15 {
+        assert_eq!(
+            soft.reading_with(
+                Some(77),
+                false,
+                true,
+                12,
+                pwr(91_000),
+                cfg,
+                8_000 + i * 1_000
+            ),
+            SoftDecision::None
+        );
+    }
+    assert_eq!(soft.ceiling(), Some(12));
+
+    // At rung 1 (soft_min), flat 77 C / 91 W holds rung 1 indefinitely.
+    let mut soft = SoftCeiling::new(80);
+    engage_passive(&mut soft, cfg);
+    assert_eq!(
+        soft.reading_with(Some(79), false, true, 16, pwr(110_000), cfg, 2_000),
+        SoftDecision::Stepped {
+            celsius: 79,
+            from: 16,
+            to: 1
+        }
+    );
+    for i in 0..20 {
+        assert_eq!(
+            soft.reading_with(
+                Some(77),
+                false,
+                true,
+                1,
+                pwr(91_000),
+                cfg,
+                3_000 + i * 1_000
+            ),
+            SoftDecision::None
+        );
+    }
+    assert_eq!(soft.ceiling(), Some(1));
+}
+
+#[test]
+fn passive_step_up_4s_warm_cool_and_rolling_window_reset() {
+    let cfg = passive_cfg_07();
+    let mut soft = SoftCeiling::new(80);
+    engage_passive(&mut soft, cfg);
+    assert_eq!(
+        soft.reading_with(Some(79), false, true, 16, pwr(110_000), cfg, 2_000),
+        SoftDecision::Stepped {
+            celsius: 79,
+            from: 16,
+            to: 1
+        }
+    );
+
+    // Warm recovery (<= 76 C, mean <= 80 W): 4 s (5 readings) steps +2 (1 -> 3).
+    // First reading drops from 79 -> 76 (not rising); Pending / Unavailable block recovery.
+    assert_eq!(
+        soft.reading_with(Some(76), false, true, 1, PowerState::Pending, cfg, 3_000),
+        SoftDecision::None
+    );
+    assert_eq!(
+        soft.reading_with(
+            Some(76),
+            false,
+            true,
+            1,
+            PowerState::Unavailable,
+            cfg,
+            3_500
+        ),
+        SoftDecision::None
+    );
+    for i in 0..4 {
+        assert_eq!(
+            soft.reading_with(
+                Some(76),
+                false,
+                true,
+                1,
+                pwr(72_000),
+                cfg,
+                4_000 + i * 1_000
+            ),
+            SoftDecision::None
+        );
+    }
+    assert_eq!(
+        soft.reading_with(Some(76), false, true, 1, pwr(72_000), cfg, 8_000),
+        SoftDecision::Stepped {
+            celsius: 76,
+            from: 1,
+            to: 3
+        }
+    );
+
+    // Rising temperature cancels step-up accumulation.
+    for i in 0..4 {
+        assert_eq!(
+            soft.reading_with(
+                Some(75),
+                false,
+                true,
+                3,
+                pwr(72_000),
+                cfg,
+                9_000 + i * 1_000
+            ),
+            SoftDecision::None
+        );
+    }
+    assert_eq!(
+        soft.reading_with(Some(76), false, true, 3, pwr(72_000), cfg, 13_000),
+        SoftDecision::None
+    );
+
+    // Rolling window reset on 94 W (< PASSIVE_STEP_DOWN_MW = 95 W): [94, 94, 94, 94, 72 W] has
+    // mean 89.6 W > 80 W, resets to keep only the 72 W sample at t = 18_000, so 4 more 72 W
+    // readings step 3 -> 5 (removing the reset would fail at t = 22_000).
+    for i in 0..4 {
+        assert_eq!(
+            soft.reading_with(
+                Some(75),
+                false,
+                true,
+                3,
+                pwr(94_000),
+                cfg,
+                14_000 + i * 1_000
+            ),
+            SoftDecision::None
+        );
+    }
+    assert_eq!(
+        soft.reading_with(Some(75), false, true, 3, pwr(72_000), cfg, 18_000),
+        SoftDecision::None
+    );
+    for i in 0..3 {
+        assert_eq!(
+            soft.reading_with(
+                Some(75),
+                false,
+                true,
+                3,
+                pwr(72_000),
+                cfg,
+                19_000 + i * 1_000
+            ),
+            SoftDecision::None
+        );
+    }
+    assert_eq!(
+        soft.reading_with(Some(75), false, true, 3, pwr(72_000), cfg, 22_000),
+        SoftDecision::Stepped {
+            celsius: 75,
+            from: 3,
+            to: 5
+        }
+    );
+
+    // Cool recovery (<= 74 C, mean <= 95 W): steps +4 (5 -> 9 -> 13 -> 16 clamped).
+    let mut t = 23_000u64;
+    for (from, to) in [(5, 9), (9, 13), (13, 16)] {
+        for i in 0..4 {
+            assert_eq!(
+                soft.reading_with(Some(74), false, true, from, pwr(90_000), cfg, t + i * 1_000),
+                SoftDecision::None
+            );
+        }
+        assert_eq!(
+            soft.reading_with(Some(74), false, true, from, pwr(90_000), cfg, t + 4_000),
+            SoftDecision::Stepped {
+                celsius: 74,
+                from,
+                to
+            }
+        );
+        t += 5_000;
+    }
+    assert_eq!(soft.ceiling(), Some(16));
+}
+
+#[test]
+fn passive_step_up_blocks_prefill_spike_ticks() {
+    let cfg = passive_cfg_07();
+
+    // Case 1: 75 C, cur = 3, four 70 W ticks then a 119 W spike on tick 5 must not step up
+    // and must reset the step-up window.
+    let mut soft = SoftCeiling::new(80);
+    engage_passive(&mut soft, cfg);
+    assert_eq!(
+        soft.reading_with(Some(79), false, true, 16, pwr(110_000), cfg, 2_000),
+        SoftDecision::Stepped {
+            celsius: 79,
+            from: 16,
+            to: 1,
+        }
+    );
+    for i in 0..4 {
+        assert_eq!(
+            soft.reading_with(
+                Some(76),
+                false,
+                true,
+                1,
+                pwr(70_000),
+                cfg,
+                3_000 + i * 1_000
+            ),
+            SoftDecision::None
+        );
+    }
+    assert_eq!(
+        soft.reading_with(Some(76), false, true, 1, pwr(70_000), cfg, 7_000),
+        SoftDecision::Stepped {
+            celsius: 76,
+            from: 1,
+            to: 3,
+        }
+    );
+    for i in 0..4 {
+        assert_eq!(
+            soft.reading_with(
+                Some(75),
+                false,
+                true,
+                3,
+                pwr(70_000),
+                cfg,
+                8_000 + i * 1_000
+            ),
+            SoftDecision::None
+        );
+    }
+    assert_eq!(
+        soft.reading_with(Some(75), false, true, 3, pwr(119_000), cfg, 12_000),
+        SoftDecision::None
+    );
+    assert_eq!(soft.ceiling(), Some(3));
+    for i in 0..4 {
+        assert_eq!(
+            soft.reading_with(
+                Some(75),
+                false,
+                true,
+                3,
+                pwr(70_000),
+                cfg,
+                13_000 + i * 1_000
+            ),
+            SoftDecision::None
+        );
+    }
+    assert_eq!(
+        soft.reading_with(Some(75), false, true, 3, pwr(70_000), cfg, 17_000),
+        SoftDecision::Stepped {
+            celsius: 75,
+            from: 3,
+            to: 5,
+        }
+    );
+
+    // Case 2: 74 C, cur = 1, four 72 W ticks then a 180 W prefill spike on tick 5 must not
+    // step up (fast_target is Some(9)) and must reset the step-up window.
+    let mut soft = SoftCeiling::new(80);
+    engage_passive(&mut soft, cfg);
+    assert_eq!(
+        soft.reading_with(Some(79), false, true, 16, pwr(110_000), cfg, 2_000),
+        SoftDecision::Stepped {
+            celsius: 79,
+            from: 16,
+            to: 1,
+        }
+    );
+    for i in 0..4 {
+        assert_eq!(
+            soft.reading_with(
+                Some(74),
+                false,
+                true,
+                1,
+                pwr(72_000),
+                cfg,
+                3_000 + i * 1_000
+            ),
+            SoftDecision::None
+        );
+    }
+    assert_eq!(
+        soft.reading_with(Some(74), false, true, 1, pwr(180_000), cfg, 7_000),
+        SoftDecision::None
+    );
+    assert_eq!(soft.ceiling(), Some(1));
+    for i in 0..4 {
+        assert_eq!(
+            soft.reading_with(
+                Some(74),
+                false,
+                true,
+                1,
+                pwr(72_000),
+                cfg,
+                8_000 + i * 1_000
+            ),
+            SoftDecision::None
+        );
+    }
+    assert_eq!(
+        soft.reading_with(Some(74), false, true, 1, pwr(72_000), cfg, 12_000),
+        SoftDecision::Stepped {
+            celsius: 74,
+            from: 1,
+            to: 5,
+        }
+    );
+}
+
+#[test]
+fn passive_release_at_70c_30s_and_hard_to_soft_preserves_rung_1() {
+    let cfg = passive_cfg_07();
+    let mut hard = Ceiling::new(80);
+    let mut soft = SoftCeiling::new(80);
+    engage_passive(&mut soft, cfg);
+    assert_eq!(
+        soft.reading_with(Some(79), false, true, 16, pwr(110_000), cfg, 2_000),
+        SoftDecision::Stepped {
+            celsius: 79,
+            from: 16,
+            to: 1
+        }
+    );
+    assert_eq!(soft.ceiling(), Some(1));
+
+    // Escalate to hard overheat (80 C x 3); soft stays silently armed at rung 1.
+    let mut t = 3_000u64;
+    for i in 0..3 {
+        let hd = hard.reading(Some(80), t);
+        let sd = soft.reading_with(Some(80), hard.engaged(), false, 1, pwr(110_000), cfg, t);
+        assert_eq!(sd, SoftDecision::None);
+        if i == 2 {
+            assert_eq!(hd, Decision::Engaged { celsius: 80 });
+        }
+        t += 1_000;
+    }
+    assert!(hard.engaged());
+    assert_eq!(soft.ceiling(), Some(1));
+
+    // Cool at 75 C for 30 s (31 readings): hard releases, soft stays engaged at rung 1.
+    for i in 0..31 {
+        let hd = hard.reading(Some(75), t);
+        let sd = soft.reading_with(Some(75), hard.engaged(), false, 0, pwr(70_000), cfg, t);
+        assert_eq!(sd, SoftDecision::None);
+        if i == 30 {
+            assert!(matches!(hd, Decision::Released { celsius: 75, .. }));
+        }
+        t += 1_000;
+    }
+    assert!(!hard.engaged());
+    assert!(soft.engaged());
+    assert_eq!(soft.ceiling(), Some(1));
+
+    // 71 C never releases passive soft (independent of the 72 C engage threshold).
+    for i in 0..35 {
+        assert_eq!(
+            soft.reading_with(
+                Some(71),
+                false,
+                true,
+                1,
+                PowerState::Unavailable,
+                cfg,
+                t + i * 1_000
+            ),
+            SoftDecision::None
+        );
+    }
+    t += 35_000;
+    // 29 s at 70 C interrupted by u32::MAX (no overflow/panic) restarts the 30 s wait.
+    for i in 0..30 {
+        assert_eq!(
+            soft.reading_with(
+                Some(70),
+                false,
+                true,
+                1,
+                PowerState::Pending,
+                cfg,
+                t + i * 1_000
+            ),
+            SoftDecision::None
+        );
+    }
+    t += 30_000;
+    assert_eq!(
+        soft.reading_with(
+            Some(u32::MAX),
+            false,
+            true,
+            1,
+            PowerState::Unavailable,
+            cfg,
+            t
+        ),
+        SoftDecision::None
+    );
+    t += 1_000;
+    for i in 0..30 {
+        assert_eq!(
+            soft.reading_with(
+                Some(70),
+                false,
+                true,
+                1,
+                PowerState::Pending,
+                cfg,
+                t + i * 1_000
+            ),
+            SoftDecision::None
+        );
+    }
+    assert_eq!(
+        soft.reading_with(
+            Some(70),
+            false,
+            true,
+            1,
+            PowerState::Pending,
+            cfg,
+            t + 30_000
+        ),
+        SoftDecision::Released {
+            celsius: 70,
+            peak: 255,
+            ms: (t + 30_000) - 1_000,
+        }
+    );
+    assert!(!soft.engaged());
+    assert_eq!(soft.ceiling(), None);
+}
+
+fn run_soft_passive(
+    ceiling: &mut SoftCeiling,
+    start: u64,
+    readings: &[Option<u32>],
+    current_rung: usize,
+    power: PowerState,
+    cfg: SoftConfig,
+) -> Vec<(u64, SoftDecision)> {
+    readings
+        .iter()
+        .enumerate()
+        .map(|(index, &reading)| {
+            let now = start + 1000 * index as u64;
+            (
+                now,
+                ceiling.reading_with(reading, false, true, current_rung, power, cfg, now),
+            )
+        })
+        .filter(|(_, decision)| *decision != SoftDecision::None)
+        .collect()
 }
