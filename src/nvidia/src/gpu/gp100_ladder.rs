@@ -1022,18 +1022,50 @@ pub const LADDER_03: [Rung; 3] = [
 ];
 
 /// P100-PCIE-16GB card 07 (PCI 0000:07:00.0, VBIOS 86.00.41.00.06), stock 580.196.11
-/// (captured 2026-12-25 & 2026-12-26): CLK SET / VOLT SET at 810 (highest target 687.5/693.75 mV
-/// in v2-run1..3; first point / settled 47 C idle 681.25/687.5 mV; warm burn floor 675/681.25 mV),
-/// 2379/2354/2303/2126 (731.25/731.25 mV), 2632/2581/2531/2354 (793.75/793.75 mV under CUDA FMA
-/// burn) and 2657/2607/2556/2379 (800/800 mV under CUDA FMA burn) — `PlanTop::Stock` builds
-/// (stage 1 2379, stage 2 2657). `recorded` counts distinct CLK SETs per rung across `v2-run1..3`
-/// + `fast_sniff` (10, 5, 1, 2).
+/// (captured 2026-12-25 & 2026-12-26 across `v2-run1..3`, `s8-stock-sweep`, `s8-stock-sweep-v2`,
+/// and `s8-stock-sweep-cold`): 30 genuine stock operating points from `405.0 MHz` (`810_000`) to
+/// `1328.5 MHz` (`2_657_000`). Rung 0 (`810_000`) keeps `[687_500, 693_750]` as recorded in all
+/// three `v2-run1..3` starts at 47 °C when returning from `1189.5 MHz`, so `PLAN_MARGIN_STEPS = 2`
+/// retains `[700_000, 706_250]` and zero-margin ladder mode never undervolts recorded stock.
+/// Rungs 1–19 (`544..1050 MHz`) were recorded warm (`57–65 °C`) at `[675_000, 681_250]` and rung
+/// 20 (`1075.5 MHz`) at `[681_250, 681_250]`; their `stock_uv` uses the card's settled 47 °C floor
+/// `[681_250, 687_500]` (`first_point_uv`), derived so cold-card / zero-margin operation and
+/// `AboveStockStep` align with rung 0's 47 °C `[687_500, 693_750]` target (keeping
+/// `0 <= target - stock <= STEP_UV` and monotonicity with rung 21's `[693_750, 693_750]`).
+/// `PlanTop::Stock` builds (stage 1 `2379` at rung 24, stage 2 `2657` at rung 29); `floor_rung`
+/// is rung 9 (`1594`, `797.0 MHz`).
 #[rustfmt::skip]
-pub const LADDER_07: [Rung; 4] = [
-    rung([810_000, 1_544_000, 1_544_000, 1_670_000], [687_500, 693_750], [687_500, 693_750], 10),
-    rung([2_379_000, 2_354_000, 2_303_000, 2_126_000], [731_250, 731_250], [731_250, 731_250], 5),
-    rung([2_632_000, 2_581_000, 2_531_000, 2_354_000], [793_750, 793_750], [793_750, 793_750], 1),
-    rung([2_657_000, 2_607_000, 2_556_000, 2_379_000], [800_000, 800_000], [800_000, 800_000], 2),
+pub const LADDER_07: [Rung; 30] = [
+    rung([  810_000, 1_544_000, 1_544_000, 1_670_000], [687_500, 693_750], [687_500, 693_750], 14),
+    rung([1_088_000, 1_544_000, 1_544_000, 1_670_000], [681_250, 687_500], [687_500, 693_750],  4),
+    rung([1_164_000, 1_544_000, 1_544_000, 1_670_000], [681_250, 687_500], [687_500, 693_750],  2),
+    rung([1_240_000, 1_544_000, 1_544_000, 1_670_000], [681_250, 687_500], [687_500, 693_750],  2),
+    rung([1_316_000, 1_544_000, 1_544_000, 1_670_000], [681_250, 687_500], [687_500, 693_750],  2),
+    rung([1_392_000, 1_544_000, 1_544_000, 1_670_000], [681_250, 687_500], [687_500, 693_750],  3),
+    rung([1_468_000, 1_544_000, 1_544_000, 1_670_000], [681_250, 687_500], [687_500, 693_750],  2),
+    rung([1_518_000, 1_544_000, 1_544_000, 1_670_000], [681_250, 687_500], [687_500, 693_750],  3),
+    rung([1_569_000, 1_569_000, 1_544_000, 1_670_000], [681_250, 687_500], [687_500, 693_750],  3),
+    rung([1_594_000, 1_569_000, 1_544_000, 1_670_000], [681_250, 687_500], [687_500, 693_750],  3),
+    rung([1_645_000, 1_620_000, 1_594_000, 1_670_000], [681_250, 687_500], [687_500, 693_750],  3),
+    rung([1_695_000, 1_695_000, 1_645_000, 1_670_000], [681_250, 687_500], [687_500, 693_750],  3),
+    rung([1_746_000, 1_746_000, 1_695_000, 1_670_000], [681_250, 687_500], [687_500, 693_750],  3),
+    rung([1_797_000, 1_797_000, 1_746_000, 1_670_000], [681_250, 687_500], [687_500, 693_750],  3),
+    rung([1_847_000, 1_847_000, 1_797_000, 1_670_000], [681_250, 687_500], [687_500, 693_750],  3),
+    rung([1_898_000, 1_898_000, 1_847_000, 1_721_000], [681_250, 687_500], [687_500, 693_750],  3),
+    rung([1_949_000, 1_949_000, 1_898_000, 1_771_000], [681_250, 687_500], [687_500, 693_750],  3),
+    rung([1_999_000, 2_025_000, 1_974_000, 1_822_000], [681_250, 687_500], [687_500, 693_750],  3),
+    rung([2_050_000, 2_025_000, 1_974_000, 1_822_000], [681_250, 687_500], [687_500, 693_750],  3),
+    rung([2_100_000, 2_075_000, 2_025_000, 1_873_000], [681_250, 687_500], [687_500, 693_750],  3),
+    rung([2_151_000, 2_126_000, 2_075_000, 1_923_000], [681_250, 687_500], [687_500, 693_750],  3),
+    rung([2_202_000, 2_176_000, 2_126_000, 1_974_000], [693_750, 693_750], [693_750, 693_750],  3),
+    rung([2_252_000, 2_227_000, 2_176_000, 2_025_000], [700_000, 700_000], [700_000, 700_000],  2),
+    rung([2_303_000, 2_278_000, 2_227_000, 2_050_000], [712_500, 712_500], [712_500, 712_500],  3),
+    rung([2_379_000, 2_354_000, 2_303_000, 2_126_000], [731_250, 731_250], [731_250, 731_250], 10),
+    rung([2_455_000, 2_430_000, 2_379_000, 2_202_000], [750_000, 750_000], [750_000, 750_000],  2),
+    rung([2_531_000, 2_505_000, 2_455_000, 2_278_000], [775_000, 775_000], [775_000, 775_000],  3),
+    rung([2_607_000, 2_581_000, 2_531_000, 2_354_000], [793_750, 793_750], [793_750, 793_750],  2),
+    rung([2_632_000, 2_581_000, 2_531_000, 2_354_000], [793_750, 793_750], [793_750, 793_750],  3),
+    rung([2_657_000, 2_607_000, 2_556_000, 2_379_000], [800_000, 800_000], [800_000, 800_000],  5),
 ];
 
 /// Card 09 (PCI 0000:09:00.0).
@@ -1718,7 +1750,7 @@ mod tests {
         assert_eq!(ladder(0, 0x09, 0, 0).map(<[Rung]>::len), Some(47));
         assert_eq!(ladder(0, 0x02, 0, 0).map(<[Rung]>::len), Some(3));
         assert_eq!(ladder(0, 0x03, 0, 0).map(<[Rung]>::len), Some(3));
-        assert_eq!(ladder(0, 0x07, 0, 0).map(<[Rung]>::len), Some(4));
+        assert_eq!(ladder(0, 0x07, 0, 0).map(<[Rung]>::len), Some(30));
         assert_eq!(ladder(0, 0x0b, 0, 0), None);
         assert_eq!(ladder(1, 0x0a, 0, 0), None);
         assert_eq!(ladder(0, 0x0a, 0, 1), None);
@@ -2547,12 +2579,12 @@ mod bus01_02_ladders {
     /// limit 818.75 mV (duty <= 83, VID >= 61), ladder/plan walks across warm (675/681.25 mV),
     /// nominal 47 C (681.25/687.5 mV), highest-810 (687.5/693.75 mV), extrapolated cold (~25 C,
     /// 693.75/700 and 700/706.25 mV), and VBIOS cold-boot (800/800 mV) read-backs, plus
-    /// `check_limit_jump` and power-cap stepping through rung 2 (`2_632_000` kHz).
+    /// `check_limit_jump` and power-cap stepping across the 30-rung `LADDER_07`.
     #[test]
     fn bus07_identity_plan_and_ladder_walk() {
         let addr_07 = (0, 0x07, 0, 0);
         let rungs = ladder(0, 0x07, 0, 0).expect("LADDER_07");
-        assert_eq!(rungs.len(), 4);
+        assert_eq!(rungs.len(), 30);
         assert_eq!(plan_top_khz(0, 0x07, 0, 0), 2_379_000);
         assert_eq!(outer_limit_uv(0, 0x07, 0, 0), Some(818_750));
         let range = evaluated_range(0, 0x07, 0, 0).expect("evaluated_range 07");
@@ -2628,12 +2660,12 @@ mod bus01_02_ladders {
         let stock = plan(0, 0x07, 0, 0, PlanTop::Stock).expect("stock plan");
         assert_eq!(
             (stock.top, stock.high, stock.aim(), stock.outer_uv),
-            (1, Some(3), 3, 818_750)
+            (24, Some(29), 29, 818_750)
         );
         let one = plan(0, 0x07, 0, 0, PlanTop::StageOne).expect("stage one");
         assert_eq!(
             (one.top, one.high, one.aim(), one.outer_uv),
-            (1, None, 1, 818_750)
+            (24, None, 24, 818_750)
         );
 
         let devinit_clocks = [499_573, 1_544_062, 1_544_062, 1_670_624];
@@ -2653,9 +2685,9 @@ mod bus01_02_ladders {
                 clocks: devinit_clocks,
             };
 
-            // Full adjacent ladder walk up (0 -> 1 -> 2 -> 3) and back down (3 -> 2 -> 1 -> 0).
+            // Full adjacent ladder walk up (0..=29) and back down (29..=0).
             let ladder_cap = [800_000; RAILS];
-            assert_eq!(check_plan(rungs, 3, &boot_point, ladder_cap), Ok(()));
+            assert_eq!(check_plan(rungs, 29, &boot_point, ladder_cap), Ok(()));
             let (mut at, order) = check_move(rungs, None, 0, &boot_point, ladder_cap).unwrap();
             let expect_ladder_rung0 =
                 if boot_uv[0] <= rungs[0].target_uv[0] && boot_uv[1] <= rungs[0].target_uv[1] {
@@ -2676,7 +2708,7 @@ mod bus01_02_ladders {
             }
             assert_eq!(at, rungs[0].point());
 
-            // StageOne plan: window and jump checks (0 -> 1 -> 0).
+            // StageOne plan: window and jump checks (0 -> 24 -> 0).
             let (duty1, code1) = plan_window(&one, boot_uv, 160, 0, 0);
             if boot_uv[0] <= 743_750 && boot_uv[1] <= 743_750 {
                 assert_eq!((duty1, code1), (71, 73));
@@ -2688,7 +2720,7 @@ mod bus01_02_ladders {
             assert!(cap1.iter().all(|&uv| uv <= 818_750));
             assert_eq!(one.check(&boot_point, cap1), Ok(()));
 
-            // Stock plan: window and jump checks (0 -> 1 -> 3 -> 1 -> 0 and 3 -> 0).
+            // Stock plan: window and jump checks (0 -> 24 -> 29 -> 24 -> 0 and 29 -> 0).
             let (duty2, code2) = plan_window(&stock, boot_uv, 160, 0, 0);
             assert_eq!((duty2, code2), (82, 62));
             assert!(duty2 <= 83 && code2 >= 61);
@@ -2700,49 +2732,56 @@ mod bus01_02_ladders {
             let (zero, order) = stock.check_jump(None, 0, &boot_point, cap2).unwrap();
             assert_eq!(order, expect_plan_rung0_order);
             assert_eq!(zero.rails.map(|r| r.target_uv), [700_000, 706_250]);
-            let (stage1, order) = stock.check_jump(Some(0), 1, &zero, cap2).unwrap();
+            let (stage1, order) = stock.check_jump(Some(0), 24, &zero, cap2).unwrap();
             assert_eq!(order, Order::VoltageFirst);
-            let (stage2, order) = stock.check_jump(Some(1), 3, &stage1, cap2).unwrap();
+            let (stage2, order) = stock.check_jump(Some(24), 29, &stage1, cap2).unwrap();
             assert_eq!(order, Order::VoltageFirst);
             assert_eq!(stage2.rails.map(|r| r.target_uv), [812_500; RAILS]);
-            let (back1, order) = stock.check_jump(Some(3), 1, &stage2, cap2).unwrap();
+            let (back1, order) = stock.check_jump(Some(29), 24, &stage2, cap2).unwrap();
             assert_eq!(order, Order::ClockFirst);
             assert_eq!(back1, stage1);
-            let (back0, order) = stock.check_jump(Some(1), 0, &back1, cap2).unwrap();
+            let (back0, order) = stock.check_jump(Some(24), 0, &back1, cap2).unwrap();
             assert_eq!(order, Order::ClockFirst);
             assert_eq!(back0, zero);
-            let (direct0, order) = stock.check_jump(Some(3), 0, &stage2, cap2).unwrap();
+            let (direct0, order) = stock.check_jump(Some(29), 0, &stage2, cap2).unwrap();
             assert_eq!(order, Order::ClockFirst);
             assert_eq!(direct0, zero);
 
-            // Power-cap / limit jumps through rung 2 (`2_632_000` kHz, 806.25 mV with margin):
-            // 3 -> 2 -> 1 -> 0 and back 0 -> 1 -> 2 -> 3.
-            let (r2_dn, ord) = stock.check_limit_jump(3, 2, 3, &stage2, cap2).unwrap();
+            // Power-cap / limit jumps through rungs 28 (`2_632_000` kHz) and 27 (`2_607_000` kHz,
+            // both 806.25 mV with margin): 29 -> 28 -> 27 -> 24 -> 0 and 0 -> 24 -> 27 -> 28 -> 29.
+            let (r28_dn, ord) = stock.check_limit_jump(29, 28, 29, &stage2, cap2).unwrap();
             assert_eq!(ord, Order::ClockFirst);
-            assert_eq!(r2_dn.rails.map(|r| r.target_uv), [806_250; RAILS]);
-            let (r1_dn, ord) = stock.check_limit_jump(2, 1, 2, &r2_dn, cap2).unwrap();
+            assert_eq!(r28_dn.rails.map(|r| r.target_uv), [806_250; RAILS]);
+            let (r27_dn, ord) = stock.check_limit_jump(28, 27, 28, &r28_dn, cap2).unwrap();
             assert_eq!(ord, Order::ClockFirst);
-            assert_eq!(r1_dn, stage1);
-            let (r0_dn, ord) = stock.check_limit_jump(1, 0, 1, &r1_dn, cap2).unwrap();
+            assert_eq!(r27_dn.rails.map(|r| r.target_uv), [806_250; RAILS]);
+            let (r24_dn, ord) = stock.check_limit_jump(27, 24, 27, &r27_dn, cap2).unwrap();
+            assert_eq!(ord, Order::ClockFirst);
+            assert_eq!(r24_dn, stage1);
+            let (r0_dn, ord) = stock.check_limit_jump(24, 0, 24, &r24_dn, cap2).unwrap();
             assert_eq!(ord, Order::ClockFirst);
             assert_eq!(r0_dn, zero);
-            let (r1_up, ord) = stock.check_limit_jump(0, 1, 3, &r0_dn, cap2).unwrap();
+            let (r24_up, ord) = stock.check_limit_jump(0, 24, 29, &r0_dn, cap2).unwrap();
             assert_eq!(ord, Order::VoltageFirst);
-            assert_eq!(r1_up, stage1);
-            let (r2_up, ord) = stock.check_limit_jump(1, 2, 3, &r1_up, cap2).unwrap();
+            assert_eq!(r24_up, stage1);
+            let (r27_up, ord) = stock.check_limit_jump(24, 27, 29, &r24_up, cap2).unwrap();
             assert_eq!(ord, Order::VoltageFirst);
-            assert_eq!(r2_up, r2_dn);
-            let (r3_up, ord) = stock.check_limit_jump(2, 3, 3, &r2_up, cap2).unwrap();
+            assert_eq!(r27_up, r27_dn);
+            let (r28_up, ord) = stock.check_limit_jump(27, 28, 29, &r27_up, cap2).unwrap();
             assert_eq!(ord, Order::VoltageFirst);
-            assert_eq!(r3_up, stage2);
+            assert_eq!(r28_up, r28_dn);
+            let (r29_up, ord) = stock.check_limit_jump(28, 29, 29, &r28_up, cap2).unwrap();
+            assert_eq!(ord, Order::VoltageFirst);
+            assert_eq!(r29_up, stage2);
         }
 
-        // Power-cap floor and step-down governor on 4-rung LADDER_07 (`3 -> 2 -> 1 -> 0`).
-        assert_eq!(super::super::gp100_app_clock::floor_rung(rungs), 0);
+        // Power-cap floor (rung 9 = 797.0 MHz) and step-down governor on 30-rung LADDER_07.
+        assert_eq!(super::super::gp100_app_clock::floor_rung(rungs), 9);
+        assert_eq!(rungs[9].clocks[0], 1_594_000);
         let mut gov = super::super::gp100_power_cap::Governor::default();
-        let mut held = 3usize;
-        let mut stepped = [0usize; 3];
-        for slot in &mut stepped {
+        let mut held = 29usize;
+        let mut stepped = std::vec::Vec::new();
+        while held > 9 {
             let mut down = None;
             for _ in 0..10 {
                 let d = gov.tick(super::super::gp100_power_cap::Input {
@@ -2750,8 +2789,8 @@ mod bus01_02_ladders {
                     reading_mw: Some(265_000),
                     settled: true,
                     held,
-                    free: 3,
-                    floor: 0,
+                    free: 29,
+                    floor: 9,
                 });
                 if let super::super::gp100_power_cap::Decision::Down { to, .. } = d {
                     down = Some(to);
@@ -2759,9 +2798,9 @@ mod bus01_02_ladders {
                     break;
                 }
             }
-            *slot = down.expect("governor steps down over 250 W cap");
+            stepped.push(down.expect("governor steps down over 250 W cap"));
         }
-        assert_eq!(stepped, [2, 1, 0]);
+        assert_eq!(stepped, (9..=28).rev().collect::<std::vec::Vec<_>>());
 
         // Even with a high boot read-back, `plan_window` stays <= outer_limit_uv (818_750).
         let (duty_max, code_min) = plan_window(&stock, [900_000; RAILS], 160, 0, 0);

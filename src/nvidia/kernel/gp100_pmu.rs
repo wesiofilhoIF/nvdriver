@@ -676,17 +676,21 @@ pub(crate) mod note {
     /// engaged: `TRIP_READINGS` = 3 readings in a row at or above the hard threshold; 2 hard
     /// released: every reading `RELEASE_BELOW_C` = 5 C or more under the hard threshold for
     /// `RELEASE_MS` = 30 s; 3 a reading that is not a temperature, once per run of them, engages
-    /// the hard ceiling at the floor rung until valid cool readings return for `RELEASE_MS`;
+    /// the hard ceiling at rung 0 (`405 MHz`) when the plan has a soft tier (`has_soft`,
+    /// including `07`, `0a`, and `09` under both `Stock` and `StageOne`), or at `floor_rung` only
+    /// when `!has_soft`, until valid cool readings return for `RELEASE_MS`;
     /// 4 soft engaged: `TRIP_READINGS` = 3 readings in a row at or above `threshold -
-    /// SOFT_BELOW_C` on a plan above `plan.top`, lowering the ceiling to `soft_rung =
-    /// plan.top.max(floor)` with `emergency = false`; 5 soft released: every reading
-    /// `SOFT_RELEASE_BELOW_C` = 5 C or more under the soft threshold for `RELEASE_MS` = 30 s),
+    /// SOFT_BELOW_C` on a plan above `soft_start`, lowering the ceiling to `soft_start` (from
+    /// `gp100_thermal::soft_bounds`) with `emergency = false`; 5 soft released: every reading
+    /// `SOFT_RELEASE_BELOW_C` = 5 C or more under the soft threshold for `RELEASE_MS` = 30 s;
+    /// 6 soft adaptive step: `SoftCeiling` stepped `SOFT_STEP_RUNGS` between `soft_start` and
+    /// `soft_min` while settled),
     /// the GPU temperature (°C; u32::MAX for 3), the threshold (°C: hard threshold for 1..3,
-    /// soft threshold for 4..5), the rung held, the rung limit moves now go to at most (the
-    /// floor rung for 1 and 3; `soft_rung` for 4 and for 2 when the soft ceiling remains armed
-    /// for staged hard-to-soft recovery; u32::MAX: none). For 1, 3 and 4 the move down follows
-    /// at the next hold tick that gets the node lock (`LIMIT_MOVE`, `LIMIT_DONE`), for 2 and 5
-    /// the move back up.
+    /// soft threshold for 4..6), the rung held, the rung limit moves now go to at most (`hard_floor`
+    /// = rung 0 when `has_soft`, else `power_floor`, for 1 and 3; active soft rung for 4, 6, and
+    /// for 2 when the soft ceiling remains armed for staged hard-to-soft recovery; u32::MAX: none).
+    /// For 1, 3, 4 and 6 the move follows at the next hold tick that gets the node lock
+    /// (`LIMIT_MOVE`, `LIMIT_DONE`), for 2 and 5 the move back up.
     pub const THERMAL: u32 = 0x4c47_045d;
     /// The plan's move up to stage 1 taken as held although its clock stayed at the clock of
     /// the rung below (`gp100_held_low::Stage`: that rung is the stage's twin, every request
@@ -1350,8 +1354,9 @@ pub(crate) struct Rtos {
     /// The host's thermal ceiling (`gp100_thermal::Ceiling`, threshold from
     /// `gp100_thermal_c`), fed once a second by `thermal_tick`, applied by `follow_limit`.
     thermal: gp100_thermal::Ceiling,
-    /// Non-emergency soft thermal tier (`gp100_thermal::SoftCeiling`, `SOFT_BELOW_C` under
-    /// `gp100_thermal_c`), applied to `lowered` (never `safety_ceiling`) when above `plan.top`.
+    /// Non-emergency adaptive soft thermal tier (`gp100_thermal::SoftCeiling`, `SOFT_BELOW_C`
+    /// under `gp100_thermal_c`), applied to `lowered` (never `safety_ceiling`) when above
+    /// `soft_start`.
     soft_thermal: gp100_thermal::SoftCeiling,
     /// `gp100_util`: on (plan held, perfmon #15 not sent: its task would reset the counters),
     /// and the idle counter reader (`gp100_util::Reader`).
@@ -4606,16 +4611,29 @@ impl Rtos {
         let celsius = (read == 0)
             .then_some(raw)
             .and_then(nv_rs_core::gpu::hwmon_telemetry::sensor_celsius);
-        let floor = gp100_app_clock::floor_rung(plan.rungs);
-        let soft_rung = soft_rung(&plan, floor);
-        let has_soft = (self.plan_rung as usize) > soft_rung;
+        let (power_floor, soft_start, soft_min) = thermal_floors(&plan);
+        let has_soft = (self.plan_rung as usize) > soft_start;
+        let hard_floor = if has_soft { 0 } else { power_floor };
+        let settled = !self.watching()
+            && !self.tripped()
+            && self
+                .soft_thermal
+                .ceiling()
+                .map_or(true, |c| (self.rung as usize) <= c);
         let now = now_ms();
         let decision = self.thermal.reading(celsius, now);
         // stock divergence SD-94: evaluate soft ceiling after hard ceiling so `hard_engaged`
-        // reflects the current tick and arms staged Hard -> Soft recovery.
+        // reflects the current tick and arms staged Hard -> Soft recovery (preserving any lower
+        // already-walked soft rung).
         let soft_decision = if has_soft {
-            self.soft_thermal
-                .reading(celsius, self.thermal.engaged(), now)
+            self.soft_thermal.reading(
+                celsius,
+                self.thermal.engaged(),
+                settled,
+                soft_start,
+                soft_min,
+                now,
+            )
         } else {
             gp100_thermal::SoftDecision::None
         };
@@ -4623,12 +4641,12 @@ impl Rtos {
             gp100_thermal::Decision::None => {}
             gp100_thermal::Decision::Engaged { celsius } => {
                 let threshold = self.thermal.threshold();
-                let mhz = plan_rung_mhz(&plan, floor);
+                let mhz = plan_rung_mhz(&plan, hard_floor);
                 self.emit_thermal_event(
                     1,
                     celsius,
                     threshold,
-                    floor as u32,
+                    hard_floor as u32,
                     9,
                     celsius,
                     threshold,
@@ -4639,7 +4657,10 @@ impl Rtos {
                 let threshold = self.thermal.threshold();
                 let seconds = (ms / 1000).min(u64::from(u32::MAX)) as u32;
                 let (ceiling, log_event) = if has_soft && self.soft_thermal.engaged() {
-                    (soft_rung as u32, 16)
+                    (
+                        self.soft_thermal.ceiling().map_or(u32::MAX, |r| r as u32),
+                        16,
+                    )
                 } else {
                     (u32::MAX, 10)
                 };
@@ -4649,12 +4670,12 @@ impl Rtos {
             }
             gp100_thermal::Decision::Lost => {
                 let threshold = self.thermal.threshold();
-                let mhz = plan_rung_mhz(&plan, floor);
+                let mhz = plan_rung_mhz(&plan, hard_floor);
                 self.emit_thermal_event(
                     3,
                     u32::MAX,
                     threshold,
-                    floor as u32,
+                    hard_floor as u32,
                     12,
                     0,
                     threshold,
@@ -4664,18 +4685,26 @@ impl Rtos {
         }
         match soft_decision {
             gp100_thermal::SoftDecision::None => {}
-            gp100_thermal::SoftDecision::Engaged { celsius } => {
+            gp100_thermal::SoftDecision::Engaged { celsius, rung } => {
                 let threshold = self.soft_thermal.threshold();
-                let mhz = plan_rung_mhz(&plan, soft_rung);
+                let mhz = plan_rung_mhz(&plan, rung);
                 self.emit_thermal_event(
                     4,
                     celsius,
                     threshold,
-                    soft_rung as u32,
+                    rung as u32,
                     14,
                     celsius,
                     threshold,
                     mhz,
+                );
+            }
+            gp100_thermal::SoftDecision::Stepped { celsius, from, to } => {
+                let threshold = self.soft_thermal.threshold();
+                let from_mhz = plan_rung_mhz(&plan, from);
+                let to_mhz = plan_rung_mhz(&plan, to);
+                self.emit_thermal_event(
+                    6, celsius, threshold, to as u32, 17, celsius, from_mhz, to_mhz,
                 );
             }
             gp100_thermal::SoftDecision::Released { celsius, ms, .. } => {
@@ -4830,17 +4859,19 @@ impl Rtos {
         let idle = self.idle_watch.idle() && !stopped;
         let target = gp100_idle::target_limit(self.clock_limit, idle, plan.rungs[0].clocks[0]);
         // The power cap governor's ceiling too (`gp100_pwr_cap`), never above the others, the
-        // non-emergency soft thermal ceiling (`soft_thermal`: `plan.top.max(floor)`, stock
-        // divergence SD-94), and the hard thermal ceiling (`thermal`: floor rung while hot or
-        // sensor reading lost). `effective_ceilings` applies `soft_thermal` only once
-        // `from <= safety_ceiling` so soft step-downs always run with `emergency = false`.
-        let floor = gp100_app_clock::floor_rung(plan.rungs);
+        // non-emergency adaptive soft thermal ceiling (`soft_thermal`, stock divergence SD-94),
+        // and the hard thermal ceiling (`thermal`: guaranteed emergency `hard_floor = 0` when
+        // `has_soft`, else `power_floor`, while hot or sensor reading lost). `effective_ceilings`
+        // applies `soft_thermal` only once `from <= safety_ceiling` so soft step-downs always
+        // run with `emergency = false`.
+        let (power_floor, soft_start, _) = thermal_floors(&plan);
+        let has_soft = (self.plan_rung as usize) > soft_start;
+        let hard_floor = if has_soft { 0 } else { power_floor };
         let (lowered, safety_ceiling) = gp100_thermal::effective_ceilings(
             self.governor.apply(ceiling),
             self.governor.apply(self.up_failures.ceiling(ceiling)),
             from,
-            floor,
-            soft_rung(&plan, floor),
+            hard_floor,
             &self.soft_thermal,
             &self.thermal,
         );
@@ -5047,13 +5078,14 @@ impl Rtos {
         // stock divergence SD-94: do not climb back up hot via `Then::Back` when a non-emergency
         // downward move misses its clock while `leg.from > thermal_ceiling` (idle drops at or
         // below `thermal_ceiling` keep `Then::Back` + `IDLE_OFF`).
-        let floor = gp100_app_clock::floor_rung(plan.rungs);
-        let thermal_ceiling = self.thermal.apply(
-            self.soft_thermal.apply(usize::MAX, soft_rung(plan, floor)),
-            floor,
-        );
+        let (power_floor, soft_start, _) = thermal_floors(plan);
+        let has_soft = self.plan_rung != NO_RUNG && (self.plan_rung as usize) > soft_start;
+        let hard_floor = if has_soft { 0 } else { power_floor };
+        let thermal_ceiling = self
+            .thermal
+            .apply(self.soft_thermal.apply(usize::MAX), hard_floor);
         let thermal_fallback =
-            move_watch::thermal_down_fallback(leg, end, then, thermal_ceiling, floor);
+            move_watch::thermal_down_fallback(leg, end, then, thermal_ceiling, hard_floor);
         if !matches!(thermal_fallback, ThermalDownFallback::None) {
             // On `ClockFirst` `Outcome::NotArrived`, voltage was never sent so regulators remain
             // at `from`; restore `self.rung` before `LIMIT_DONE` and before stepping to `floor`
@@ -5089,12 +5121,12 @@ impl Rtos {
         match thermal_fallback {
             ThermalDownFallback::StepToFloor(floor_leg) => {
                 if let Some(from_point) = plan.point(from) {
-                    let floor_khz = plan.rungs.get(floor).map_or(0, |r| r.clocks[0]);
+                    let floor_khz = plan.rungs.get(hard_floor).map_or(0, |r| r.clocks[0]);
                     let shown = floor_leg.limit.unwrap_or(u32::MAX);
                     for value in [
                         shown,
                         from as u32,
-                        floor as u32,
+                        hard_floor as u32,
                         floor_leg.ceiling as u32,
                         floor_khz,
                     ] {
@@ -6069,9 +6101,12 @@ fn plan_rung_mhz(plan: &Plan, rung: usize) -> u32 {
         .map_or(0, |rung| gp100_app_clock::shown_khz(rung.clocks[0]) / 1000)
 }
 
-/// Rung ceiling for the non-emergency soft thermal tier (stock divergence SD-94).
-fn soft_rung(plan: &Plan, floor: usize) -> usize {
-    plan.top.max(floor)
+/// `(power_floor, soft_start, soft_min)` for the adaptive soft thermal tier (stock divergence
+/// SD-94).
+fn thermal_floors(plan: &Plan) -> (usize, usize, usize) {
+    let power_floor = gp100_app_clock::floor_rung(plan.rungs);
+    let (soft_start, soft_min) = gp100_thermal::soft_bounds(plan.rungs, plan.top, power_floor);
+    (power_floor, soft_start, soft_min)
 }
 
 /// The monotonic clock in ms (`gp100_move_watch::Watch`).

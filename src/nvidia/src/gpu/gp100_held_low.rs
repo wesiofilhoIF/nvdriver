@@ -57,15 +57,15 @@
 //! (2026-12-26): on Tesla P100-PCIE-16GB (`0000:07:00.0`, `LADDER_07`), during sustained 99%
 //! LLM inference at 74 to 75 C, recovering upward from thermal throttling (`405 -> 1328 MHz` or
 //! `405 -> 1189 MHz`), Pascal's NAFLL frequency-vs-voltage/temperature droop settles steadily at
-//! 2644889..2651596 kHz (-0.456 % to -0.203 %) for rung 3 (2657000 kHz) and 2370936..2371985
-//! kHz (-0.339 % to -0.295 %) for rung 1 (2379000 kHz) with all four rail readings exact at the
+//! 2644889..2651596 kHz (-0.456 % to -0.203 %) for rung 29 (2657000 kHz) and 2370936..2371985
+//! kHz (-0.339 % to -0.295 %) for rung 24 (2379000 kHz) with all four rail readings exact at the
 //! target rung, guard clean, and zero refused samples. Later the same day (Regime 2 `-pl 155`
-//! at 80 C), a downward `Order::ClockFirst` power-cap step `rung 3 (2657000 kHz, 812.50 mV) ->
-//! rung 2 (2632000 kHz, 806.25 mV)` settled steadily at 2624520..2624745 kHz (-0.284 % to
+//! at 80 C), a downward `Order::ClockFirst` power-cap step `rung 29 (2657000 kHz, 812.50 mV) ->
+//! rung 28 (2632000 kHz, 806.25 mV)` settled steadily at 2624520..2624745 kHz (-0.284 % to
 //! -0.276 % under 2632000 kHz, 64 total off-target samples including the old clock, 0 refused,
 //! 4/4 rails exact at the origin voltage; `RUNG_WATCH` does not record zero-sample count).
 //! Because `gp100_ladder::within` is strictly +/-0.2 %, those moves missed arrival; the
-//! downward miss never sent rung 2's lower voltage and fell into `LIMIT_BACK`, climbing back
+//! downward miss never sent rung 28's lower voltage and fell into `LIMIT_BACK`, climbing back
 //! up to 1328 MHz at 80 C.
 //!
 //! The rule (`droop_held_low`), for non-fallback limit moves (`MoveCheck::Limit { back: false,
@@ -74,9 +74,9 @@
 //! `target` less `DROOP_MAX_PER_MILLE` = 0.8 %, strictly above `rungs[to - 1]` plus 0.2 %, and
 //! strictly below `target` less 0.2 %), and for a downward move `target + 0.2 %` is strictly
 //! below the origin rung's lower bound (`droop_floor(rungs, from)`, or `origin - 0.2 %` when
-//! `droop_floor` is 0 — on `LADDER_07` rung 3, `origin_low` is `2637265 kHz`, `-0.743 %`, vs
-//! worst live droop observed `-0.503 %`, and even beyond that boundary rung 2's `806.25 mV`
-//! exceeds stock's `800 mV` for rung 3), every request and every sample answered 0, no sample
+//! `droop_floor` is 0 — on `LADDER_07` rung 29, `origin_low` is `2637265 kHz`, `-0.743 %`, vs
+//! worst live droop observed `-0.503 %`, and even beyond that boundary rung 28's `806.25 mV`
+//! exceeds stock's `800 mV` for rung 29), every request and every sample answered 0, no sample
 //! read 0 anywhere in the watch
 //! (`Span::zeros == 0`), the watch ran its full time, and its tail run of contiguous samples
 //! inside `[floor, target + 0.2 %]` has at least `MIN_SAMPLES` samples with peak-to-peak
@@ -362,8 +362,8 @@ impl Droop {
     /// `limit_move` is true, `from` is `Some(from_idx)` with `from_idx != to`, `droop_floor`
     /// returns a non-zero floor, and on downward moves (`to < from_idx`) the target's upper
     /// tolerance bound lies strictly below the origin rung's lower bound (`droop_floor(from)` =
-    /// `2637265 kHz`, `-0.743 %` on `LADDER_07` rung 3, vs worst live droop observed `-0.503 %`;
-    /// even beyond that boundary rung 2's `806.25 mV` exceeds stock's `800 mV` for rung 3).
+    /// `2637265 kHz`, `-0.743 %` on `LADDER_07` rung 29, vs worst live droop observed `-0.503 %`;
+    /// even beyond that boundary rung 28's `806.25 mV` exceeds stock's `800 mV` for rung 29).
     pub fn begin(limit_move: bool, rungs: &[Rung], from: Option<usize>, to: usize) -> Self {
         if !limit_move {
             return Self::NONE;

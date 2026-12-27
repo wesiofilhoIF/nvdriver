@@ -666,7 +666,8 @@ fn a_blocked_rung_is_tried_again_after_the_cooldown() {
 fn emergency_safety_reduction_bypasses_blocked_rung_0_on_ladder_07() {
     let plan = gp100_ladder::plan(0, 0x07, 0, 0, PlanTop::Stock).unwrap();
     let floor = floor_rung(plan.rungs);
-    assert_eq!(floor, 0);
+    assert_eq!(floor, 9);
+    assert_eq!(plan.rungs[floor].clocks[0], 1_594_000);
     // Idle drop to rung 0 failed earlier and blocked rung 0 for COOLDOWN_MS.
     let blocked = Blocked {
         rung: 0,
@@ -703,7 +704,7 @@ fn is_safety_reduction_distinguishes_normal_idle_and_safety_moves() {
     assert!(is_safety_reduction(3, 2, 2));
     assert!(is_safety_reduction(2, 1, 1));
     assert!(is_safety_reduction(1, 0, 0));
-    // Thermal ceiling engaged at floor_rung (0 on LADDER_07, 16 on card 09): safety reduction.
+    // Thermal ceiling engaged at hard floor (0 when has_soft, 0 on sparse cards (01/02/03), 9 on LADDER_07, 16 on card 09): safety reduction.
     assert!(is_safety_reduction(3, 0, 0));
     assert!(is_safety_reduction(46, 16, 16));
     assert!(!is_safety_reduction(16, 0, 16));
