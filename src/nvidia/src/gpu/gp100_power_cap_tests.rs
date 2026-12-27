@@ -644,3 +644,39 @@ fn a_held_low_rung_below_the_margin_retries_the_rung_above_slowly() {
         assert!(pair[1] - pair[0] >= UP_HOLD_BACK_S, "{ups:?}");
     }
 }
+
+#[test]
+fn up_hold_back_is_30s_and_above_up_hold() {
+    const _: () = assert!(UP_HOLD_BACK_S > UP_HOLD_S);
+    assert_eq!(UP_HOLD_BACK_S, 30);
+
+    // Step down twice so stepping back into `over_rung` (TOP - 1) emits Decision::Up.
+    let mut governor = Governor::NEW;
+    run(&mut governor, WINDOW as u32, input(160_000, TOP));
+    run(&mut governor, WINDOW as u32, input(152_000, TOP - 1));
+    assert_eq!(governor.ceiling(), Some(TOP - 2));
+    let quiet = input(135_000, TOP - 2);
+    assert!(run(&mut governor, 4 + 29, quiet).is_empty());
+    assert_eq!(governor.ceiling(), Some(TOP - 2));
+    assert_eq!(
+        governor.tick(quiet),
+        Decision::Up {
+            from: TOP - 2,
+            to: TOP - 1,
+            mean_mw: 135_000
+        }
+    );
+
+    // Step down once so stepping back into `over_rung` (TOP) emits Decision::Released.
+    let mut governor = Governor::NEW;
+    run(&mut governor, WINDOW as u32, input(160_000, TOP));
+    assert_eq!(governor.ceiling(), Some(TOP - 1));
+    let quiet_top = input(135_000, TOP - 1);
+    assert!(run(&mut governor, 4 + 29, quiet_top).is_empty());
+    assert_eq!(governor.ceiling(), Some(TOP - 1));
+    assert_eq!(
+        governor.tick(quiet_top),
+        Decision::Released { mean_mw: 135_000 }
+    );
+    assert_eq!(governor.ceiling(), None);
+}

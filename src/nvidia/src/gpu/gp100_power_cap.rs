@@ -23,7 +23,7 @@
 //!   once per stay (the warning is reset when the card leaves the floor);
 //! - mean below the cap by `UP_MARGIN_MW` for `UP_HOLD_S` seconds with the card at the
 //!   ceiling: one rung up (`UP_HOLD_BACK_S` into the rung the governor last left for being
-//!   over: no hunting between two rungs); up to the rung held without the cap: released;
+//!   over: bounded); up to the rung held without the cap: released;
 //! - the reading lost for `LOST_S` seconds (or flapping so no full `WINDOW` completes): lower
 //!   the ceiling to the floor rung (never raise) and warn once; `lost_s` and the warning reset
 //!   only after a full valid `WINDOW` completes;
@@ -39,7 +39,7 @@ pub const UP_MARGIN_MW: u32 = 10_000;
 /// Seconds below the cap by the margin, at the ceiling, before a step up.
 pub const UP_HOLD_S: u32 = 20;
 /// The same, into the rung the governor last stepped down from for being over the cap.
-pub const UP_HOLD_BACK_S: u32 = 120;
+pub const UP_HOLD_BACK_S: u32 = 30;
 /// Seconds without a reading before the governor lowers the ceiling to the floor and warns.
 pub const LOST_S: u32 = 3;
 

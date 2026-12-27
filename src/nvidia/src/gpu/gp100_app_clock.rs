@@ -284,7 +284,7 @@ pub const fn rung_after_failed_back(before: usize, failed: usize, back: Outcome)
 /// the rung is tried again. A failure that depends on temperature or load (report 52: card 0a,
 /// hot, did not keep 1265 MHz at 762.5 mV) should not cost the rung for the whole session; 10
 /// minutes is long next to a load's warm-up and the governor's own steps (`UP_HOLD_BACK_S`
-/// 120 s), so a rung that keeps failing is tried at most six times an hour, and
+/// 30 s), so a rung that keeps failing is tried at most six times an hour, and
 /// `MAX_UP_FAILURES` in a row still stop the moves up for good.
 pub const COOLDOWN_MS: u64 = 600_000;
 
