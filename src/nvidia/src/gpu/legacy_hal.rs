@@ -2741,10 +2741,91 @@ pub mod fifo {
 
     /// Decode the copy-engine records in the Pascal PTOP device-info table.
     pub fn pascal_copy_runlists(words: impl IntoIterator<Item = u32>) -> Option<[Option<u8>; 9]> {
+        pascal_ptop(words, |_, _, _, _| Some(()))
+    }
+
+    /// `copy` without the logical copy engines that have no bit in `present`.
+    pub fn keep_copy_engines(mut copy: [Option<u8>; 9], present: u32) -> [Option<u8>; 9] {
+        for (lce, runlist) in copy.iter_mut().enumerate() {
+            if present >> lce & 1 == 0 {
+                *runlist = None;
+            }
+        }
+        copy
+    }
+
+    /// PFIFO engine tags on one runlist, excluding LCEs without backing hardware.
+    /// A runlist can have several engines (GP100 GR0 and CE2 both use runlist 0).
+    pub fn pascal_runlist_engines(
+        words: impl IntoIterator<Item = u32>,
+        runlist: u32,
+        present: u32,
+    ) -> Option<u32> {
+        let mut seen = 0u32;
+        let mut engines = 0u32;
+        pascal_ptop(words, |rl, tag, ce, _| {
+            let bit = 1u32 << tag?;
+            if seen & bit != 0 {
+                return None;
+            }
+            seen |= bit;
+            if u32::from(rl) == runlist && ce.is_none_or(|i| present & (1 << i) != 0) {
+                engines |= bit;
+            }
+            Some(())
+        })?;
+        (engines != 0).then_some(engines)
+    }
+
+    /// MMU fault id (`0x259c` bit, `0x2800` record) of the engine with PFIFO tag `engine`: DATA
+    /// bits 9:3, valid with bit 2. GP100: GR0 0, CE0 21, CE1 22, CE2 27.
+    pub fn pascal_engine_fault_id(
+        words: impl IntoIterator<Item = u32>,
+        engine: u32,
+    ) -> Option<u32> {
+        let mut found = None;
+        pascal_ptop(words, |_, tag, _, fault| {
+            if tag.map(u32::from) == Some(engine) {
+                found = fault.map(u32::from);
+            }
+            Some(())
+        })?;
+        found
+    }
+
+    /// Whether the engine behind an `NV_PFIFO_ENGINE_STATUS` word (`0x2640 + 8 * tag`) has a context
+    /// of TSG `tsg` loaded or on its way in or out. Bits 11:0 are the current id and 27:16 the next
+    /// one, with a TSG flag in bits 12 and 28; bits 15:13 say which of them count (Nouveau's
+    /// `gk104_engn_status`). An id left behind after the switch does not.
+    pub const fn engine_holds_tsg(status: u32, tsg: u32) -> bool {
+        let id = 0x1000 | (tsg & 0xfff);
+        let current = (status & 0x1fff) == id;
+        let next = ((status >> 16) & 0x1fff) == id;
+        match engine_context_state(status) {
+            0 => false,
+            5 => next,            // load
+            7 => current || next, // switch
+            _ => current,         // loaded or save
+        }
+    }
+
+    /// Bits 15:13 of an `NV_PFIFO_ENGINE_STATUS` word; 0 when neither context id counts.
+    pub const fn engine_context_state(status: u32) -> u32 {
+        (status >> 13) & 7
+    }
+
+    /// Decode chains once, without materializing the device table on the kernel stack.
+    /// ENUM has independent runlist-valid (bit 4) and engine-valid (bit 5) flags.
+    fn pascal_ptop(
+        words: impl IntoIterator<Item = u32>,
+        mut visit: impl FnMut(u8, Option<u8>, Option<usize>, Option<u8>) -> Option<()>,
+    ) -> Option<[Option<u8>; 9]> {
         let mut copy = [None; 9];
         let mut fields = 0u8;
         let mut instance = None;
         let mut runlist = None;
+        let mut tag_id = None;
+        let mut fault_id = None;
         let mut engine_type = None;
 
         for word in words {
@@ -2760,8 +2841,18 @@ pub mod fifo {
             }
             fields |= 1 << tag;
             match tag {
-                1 => instance = Some(((word >> 26) & 15) as usize),
-                2 => runlist = ptop_runlist(word).or(runlist),
+                1 => {
+                    instance = Some(((word >> 26) & 15) as usize);
+                    if word & 4 != 0 {
+                        fault_id = Some(((word >> 3) & 0x7f) as u8);
+                    }
+                }
+                2 => {
+                    runlist = ptop_runlist(word).or(runlist);
+                    if word & 32 != 0 {
+                        tag_id = Some(((word >> 26) & 15) as u8);
+                    }
+                }
                 3 => engine_type = Some((word & 0x7fff_fffc) >> 2),
                 _ => {}
             }
@@ -2780,23 +2871,18 @@ pub mod fifo {
                     return None;
                 }
             }
+            if let Some(rl) = runlist {
+                visit(rl, tag_id, ce, fault_id)?;
+            }
             fields = 0;
             instance = None;
             runlist = None;
+            tag_id = None;
+            fault_id = None;
             engine_type = None;
         }
 
         (fields == 0).then_some(copy)
-    }
-
-    /// `copy` without the logical copy engines that have no bit in `present`.
-    pub fn keep_copy_engines(mut copy: [Option<u8>; 9], present: u32) -> [Option<u8>; 9] {
-        for (lce, runlist) in copy.iter_mut().enumerate() {
-            if present >> lce & 1 == 0 {
-                *runlist = None;
-            }
-        }
-        copy
     }
 
     /// Kepler's 8-byte channel runlist entry: the CHID alone (nouveau's `gk104_runl_insert_chan`).

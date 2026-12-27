@@ -400,6 +400,7 @@ static void nv_rs_remove(struct pci_dev *pdev)
     /* No engines/IRQs are active during current preparation. Future runtime
      * must quiesce them before this final driver-reference handoff. */
     nv_rs_open_trace("remove-enter");
+    nv_rs_gpu_owner_begin_remove(owner);
     nv_rs_acpi_power_unregister(pdev);
     nv_rs_hwmon_unregister(pdev);
     /* Block new diagnostic /dev/nvidia-rs-<bdf> opens and join any in-flight
@@ -834,6 +835,8 @@ static int nv_rs_pm_do_resume(struct device *dev)
 
     if (!owner)
         return 0;
+    if (nv_rs_gpu_owner_runtime_lost(owner))
+        return -EIO;
     nv_rs_pm_flush_runtime_err_recovery(owner);
     gpu = nv_rs_gpu_owner_state(owner);
     decision = nv_rs_gpu_pm_resume_begin(gpu, &flags, &gpu_id);
@@ -1428,6 +1431,8 @@ static int nv_rs_pmops_runtime_resume(struct device *dev)
 
     if (!owner)
         return 0;
+    if (nv_rs_gpu_owner_runtime_lost(owner))
+        return -EIO;
     gpu_id = nv_rs_pdev_gpu_id(pdev);
     quarantine_state = nv_rs_gpu_pm_quarantine_state(gpu_id);
     if (quarantine_state == NV_RS_PM_QUARANTINE_PERMANENT) {
@@ -1605,6 +1610,14 @@ static pci_ers_result_t nv_rs_aer_slot_reset(struct pci_dev *pdev)
     u32 gpu_id = nv_rs_pdev_gpu_id(pdev);
     u32 quarantine_state;
 
+    if (nv_rs_gpu_owner_runtime_lost(owner) ||
+        !nv_rs_gpu_owner_gp107_runtime_retired(owner)) {
+        /* A link or slot reset does not prove that the quarantined PMU
+         * and channel state has been reset. Keep its backing pinned. */
+        nv_rs_gpu_owner_stop_frozen_runtime(owner, true);
+        pci_clear_master(pdev);
+        return PCI_ERS_RESULT_DISCONNECT;
+    }
     /* An admitted diagnostic open can still be on its way to reserving a boot slot. */
     if (!owner || !nv_rs_gpu_owner_wait_diagnostic_open(owner, 10000)) {
         pci_clear_master(pdev);

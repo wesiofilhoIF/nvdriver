@@ -1856,6 +1856,8 @@ pub struct ScrubCeState {
     /// when scheduling restoration fails during RC recovery, plus their original pre-recovery bits.
     pub pending_sched_restore_mask: u32,
     pub pending_sched_orig_mask: u32,
+    /// Runlists whose RC runlist-preempt write (`0x2638`) was not confirmed issued yet.
+    pub unissued_preempt: u32,
 }
 
 impl ScrubCeState {
@@ -1877,8 +1879,40 @@ impl ScrubCeState {
             seq: 0,
             pending_sched_restore_mask: 0,
             pending_sched_orig_mask: 0,
+            unissued_preempt: 0,
         }
     }
+}
+
+/// Fault target passed to [`LiveEngine::rc_clear_engine_faults`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RcTarget {
+    pub runlist: u32,
+    /// The hardware id of the TSG, when its channel is still known.
+    pub tsg: Option<u32>,
+    /// A PGRAPH exception (Xid 13), which can only come from GR0.
+    pub gr_exception: bool,
+}
+
+impl RcTarget {
+    #[cfg(test)]
+    pub const fn runlist(runlist: u32) -> Self {
+        Self {
+            runlist,
+            tsg: None,
+            gr_exception: false,
+        }
+    }
+}
+
+/// The engines of one Pascal runlist by PFIFO tag, from one look at their status words.
+struct PascalEngines {
+    tags: u32,
+    faulted: u32,
+    /// Those that hold a context of the TSG asked for.
+    holding: u32,
+    /// Busy ones whose context may be that of the TSG: no TSG was given, or the word names none.
+    unnamed_busy: u32,
 }
 
 /// One GV100 hardware P2P peer slot (`peer_id` in `0..8`, NVLink HSHUB or PCIe Mailbox).
@@ -2470,6 +2504,11 @@ impl nv_rs_core::gpu::gv100_ce_scrub::ScrubCeHw for LiveScrubCeIo<'_> {
     fn defer_sched_enable(&self, runlist: u32) -> bool {
         ((self.engine.hbm_sched_held() >> (runlist & 31)) & 1) != 0
             || (runlist == 0 && is_gr_reset_in_flight(self.engine.pci))
+            // Pascal only: `gv100_ce_scrub` pauses without queuing the RC reclaim worker (unlike
+            // `rc_clear_engine_faults`, which queues `queue_rc_sched_restore_reclaim()`), so
+            // GV100 cannot defer here.
+            || (self.engine.arch_mode.is_pascal()
+                && !self.engine.rc_preempt_complete(1 << (runlist & 31)))
     }
     fn hbm_owns_sched_disable(&self, runlist: u32) -> bool {
         ((self.engine.hbm_sched_pause_owned() >> (runlist & 31)) & 1) != 0
@@ -2679,20 +2718,28 @@ impl LiveEngine {
         self.ptop_copy
     }
 
-    fn read_ptop_copy_runlists(&mut self) -> Option<[Option<u8>; 9]> {
-        let words = (0..64).map(|index| {
+    fn ptop_words(&self) -> impl Iterator<Item = u32> + '_ {
+        (0..64).map(|index| {
             let offset = mmu_v1::NV_PTOP_DEVICE_INFO_BASE + index * 4;
             self.pci_read32_checked(u64::from(offset))
                 .unwrap_or(u32::MAX)
-        });
-        let copy = legacy_fifo::pascal_copy_runlists(words)?;
-        // The host accepts a channel on the runlist of an LCE without a PCE, but never runs it.
+        })
+    }
+
+    fn present_copy_engines(&self) -> Option<u32> {
         if self.arch_mode == EngineArchMode::Pascal(ChipId::Gp100)
             && self.read_pri_register(gp100_cold_post::PCI_ID)? == gp100_cold_post::P100_PCI_ID
         {
-            return Some(legacy_fifo::keep_copy_engines(copy, GP100_PCIE_PRESENT));
+            return Some(GP100_PCIE_PRESENT);
         }
-        Some(copy)
+        Some(u32::MAX)
+    }
+
+    fn read_ptop_copy_runlists(&mut self) -> Option<[Option<u8>; 9]> {
+        let copy = legacy_fifo::pascal_copy_runlists(self.ptop_words())?;
+        // The host accepts a channel on the runlist of an LCE without a PCE, but never runs it.
+        let present = self.present_copy_engines()?;
+        Some(legacy_fifo::keep_copy_engines(copy, present))
     }
 
     fn maxwell_copy_runlist_mask(&mut self) -> u32 {
@@ -7738,21 +7785,29 @@ impl LiveEngine {
         }
         let command = 0x0100_0000 | (group & 0xfff);
         if self.has_gp107_graphics() {
+            let lost = core::cell::Cell::new(false);
+            let read = || {
+                self.read_pri_register(TSG_PREEMPT_REG as u32)
+                    .unwrap_or_else(|| {
+                        lost.set(true);
+                        u32::MAX
+                    })
+            };
             let issued = preempt_issue_guarded(
                 None,
-                || self.read_pri_register(TSG_PREEMPT_REG as u32).unwrap_or(u32::MAX),
+                read,
                 || unsafe { nv_rs_os_busy_us(1) },
                 || self.write_pascal_register(TSG_PREEMPT_REG, command).is_ok(),
             );
             if issued != status::OK {
-                return issued;
+                return if lost.get() {
+                    status::INVALID_STATE
+                } else {
+                    issued
+                };
             }
-            let result = preempt_wait_loop(
-                None,
-                || self.read_pri_register(TSG_PREEMPT_REG as u32).unwrap_or(u32::MAX),
-                || unsafe { nv_rs_os_busy_us(1) },
-            );
-            if result == status::OK && self.flush_pascal_bar1().is_err() {
+            let result = preempt_wait_loop(None, read, || unsafe { nv_rs_os_busy_us(1) });
+            if lost.get() || (result == status::OK && self.flush_pascal_bar1().is_err()) {
                 return status::INVALID_STATE;
             }
             return result;
@@ -9168,37 +9223,194 @@ impl LiveEngine {
     /// `NV_PMC_ENABLE` so a channel a killed client left hung cannot keep the teardown from
     /// reaching the ACR restore, which holds GR and FIFO in reset anyway. `reason`: 1 drain timed
     /// out, 2 unbind failed, 4 GR not idle.
-    #[inline(never)]
-    fn reset_gp100_channel_hardware(&mut self, reason: u32) -> bool {
-        const PMC_ENABLE: u32 = 0x200;
-        const PMC_ENABLE_PFIFO: u32 = 1 << 8;
-        const PMC_ENABLE_PGRAPH: u32 = 1 << 12;
-        const PMC_ENABLE_ALL_CE: u32 = (1 << 6)
-            | (1 << 7)
-            | (1 << 9)
-            | (1 << 10)
-            | (1 << 11)
-            | (1 << 21)
-            | (1 << 22)
-            | (1 << 23)
-            | (1 << 24);
-        let mask = PMC_ENABLE_PFIFO | PMC_ENABLE_PGRAPH | PMC_ENABLE_ALL_CE;
-        let restored = (|| {
-            let pmc = self.read_pri_register(PMC_ENABLE)?;
-            self.write_pascal_register(u64::from(PMC_ENABLE), pmc & !mask).ok()?;
-            let _ = self.read_pri_register(PMC_ENABLE)?;
-            unsafe { nv_rs_os_busy_us(20) };
-            self.write_pascal_register(u64::from(PMC_ENABLE), pmc | mask).ok()?;
-            let after = self.read_pri_register(PMC_ENABLE)?;
-            unsafe { nv_rs_os_busy_us(20) };
-            (after & (pmc | PMC_ENABLE_PFIFO) == (pmc | PMC_ENABLE_PFIFO)).then_some(())
-        })()
-        .is_some();
-        if restored {
-            self.clear_pfifo_pbdma_intrs();
+    fn runlist_preempt_clear(&self, mask: u32) -> bool {
+        self.read_pri_register(RUNLIST_PREEMPT_REG as u32)
+            .is_some_and(|v| v & mask == 0)
+    }
+
+    /// Also used on retries and opportunistic scheduler restores after a runlist submit.
+    fn rc_preempt_complete(&self, mask: u32) -> bool {
+        if self.scrub_ce.unissued_preempt & mask != 0 {
+            return false;
         }
-        unsafe { nv_rs_bringup_note(self.pci, 0x4c47_0343, reason | (u32::from(restored) << 8)) };
-        restored
+        if self.has_gp107_graphics() {
+            self.fifo_pending_flags(mask) == 0
+        } else {
+            self.runlist_preempt_clear(mask)
+        }
+    }
+
+    fn issue_rc_preempt(&mut self, mask: u32) -> bool {
+        self.scrub_ce.unissued_preempt |= mask;
+        if !self.runlist_preempt_clear(mask)
+            || self.pci_write32_checked(RUNLIST_PREEMPT_REG, mask).is_err()
+        {
+            return false;
+        }
+        self.scrub_ce.unissued_preempt &= !mask;
+        true
+    }
+
+    #[inline(never)]
+    fn wait_runlist_preempt(&self, mask: u32) -> bool {
+        nv_rs_core::gpu::bar0_poll::poll_until_checked(
+            50_000,
+            1,
+            || {
+                self.read_pri_register(RUNLIST_PREEMPT_REG as u32)
+                    .ok_or(status::INVALID_STATE)
+            },
+            |v| v & mask == 0,
+            // SAFETY: a bounded busy wait with no other effect.
+            |us| unsafe { nv_rs_os_busy_us(us) },
+        )
+        .is_ok()
+    }
+
+    /// PFIFO status is indexed by PTOP engine tag, not by runlist.
+    #[inline(never)]
+    fn pascal_engines(&self, runlist: u32, tsg: Option<u32>) -> Option<PascalEngines> {
+        let tags = legacy_fifo::pascal_runlist_engines(
+            self.ptop_words(),
+            runlist,
+            self.present_copy_engines()?,
+        )?;
+        let mut engines = PascalEngines {
+            tags,
+            faulted: 0,
+            holding: 0,
+            unnamed_busy: 0,
+        };
+        let mut left = tags;
+        while left != 0 {
+            let tag = left.trailing_zeros();
+            let status = self.read_pri_register(nv_rs_core::fifo::load::ENGINE_STATUS + 8 * tag)?;
+            if status & (1 << 30) != 0 {
+                engines.faulted |= 1 << tag;
+            }
+            if tsg.is_some_and(|tsg| legacy_fifo::engine_holds_tsg(status, tsg)) {
+                engines.holding |= 1 << tag;
+            }
+            if status & (1 << 31) != 0
+                && (tsg.is_none() || legacy_fifo::engine_context_state(status) == 0)
+            {
+                engines.unnamed_busy |= 1 << tag;
+            }
+            left &= left - 1;
+        }
+        Some(engines)
+    }
+
+    /// The PFIFO tag of the engine to recover. GP100 shares runlist 0 between GR0 and CE2 (tags 0
+    /// and 11): there only an exception of GR0 itself, the TSG that the engine holds or a unique
+    /// fault identifies it; busy alone does not.
+    fn rc_engine_id(&self, target: RcTarget) -> Option<u32> {
+        if !self.arch_mode.is_pascal() {
+            return Some(target.runlist);
+        }
+        if target.gr_exception && target.runlist == 0 {
+            return Some(0);
+        }
+        let engines = self.pascal_engines(target.runlist, target.tsg)?;
+        let _ = engines.unnamed_busy;
+        [
+            engines.tags,
+            engines.faulted & engines.holding,
+            engines.holding,
+            engines.faulted,
+        ]
+        .into_iter()
+        .find(|mask| mask.is_power_of_two())
+        .map(u32::trailing_zeros)
+    }
+
+    /// The MMU fault id that a fault trigger on engine `tag` raises: 0 on a GV100, PTOP's on Pascal.
+    /// `None` when PTOP names none that `0x259c` can show. GR0 has 0 on every Pascal chip.
+    #[inline(never)]
+    fn rc_engine_fault_id(&self, tag: u32) -> Option<u32> {
+        if tag == 0 || !self.arch_mode.is_pascal() {
+            return Some(0);
+        }
+        legacy_fifo::pascal_engine_fault_id(self.ptop_words(), tag).filter(|&id| id < 32)
+    }
+
+    /// A failed read is never evidence of idle hardware. The upper half of the
+    /// diagnostic identifies the runlists whose updates could not be confirmed.
+    #[inline(never)]
+    fn fifo_pending_flags(&self, runlists: u32) -> u32 {
+        let pending = |reg, mask| self.read_pri_register(reg).is_none_or(|v| v & mask != 0);
+        let mut flags = u32::from(pending(TSG_PREEMPT_REG as u32, 1 << 20)) << 9;
+        if !self.runlist_preempt_clear(runlists) {
+            flags |= 1 << 10;
+        }
+        for rl in 0..MAX_RUNLISTS as u32 {
+            if runlists & (1 << rl) != 0
+                && pending(
+                    legacy_fifo::NV_PFIFO_ENG_RUNLIST_STATUS_BASE + 8 * rl,
+                    legacy_fifo::NV_PFIFO_ENG_RUNLIST_PENDING_BIT,
+                )
+            {
+                flags |= 1 << (16 + rl);
+            }
+        }
+        flags
+    }
+
+    /// Pulse only GP100 PTOP engine reset bits. In particular GV100's CE mask
+    /// would also enable engines which were off before retirement. Only these bits are compared:
+    /// others may be read-only, or fused off.
+    #[inline(never)]
+    fn pulse_gp100_engines(&self) -> bool {
+        use nv_rs_core::gpu::gr_golden::{PMC_ENABLE, PMC_ENABLE_GR};
+        const PFIFO: u32 = 1 << 8;
+        // PMC bits 22..24 (LCE 3..5) are omitted: PCIe P100 lacks them; other GP100 SKUs fail safe to teardown quarantine.
+        const COPY: u32 = (1 << 6) | (1 << 7) | (1 << 21);
+        const VIDEO: u32 = (1 << 18) | (1 << 19) | (1 << 4) | (1 << 15);
+        const SEC2: u32 = 1 << 14;
+        const ENGINES: u32 = PFIFO | PMC_ENABLE_GR | COPY | VIDEO | SEC2;
+        let Some(before) = self.read_pri_register(PMC_ENABLE) else {
+            return false;
+        };
+        let set = |value: u32| {
+            let written = self
+                .write_pascal_register(u64::from(PMC_ENABLE), value)
+                .is_ok();
+            let readback = self.read_pri_register(PMC_ENABLE);
+            // SAFETY: a bounded busy wait with no other effect.
+            unsafe { nv_rs_os_busy_us(20) };
+            written && readback.is_some_and(|word| word & ENGINES == value & ENGINES)
+        };
+        // Always attempt the restore, even if the disable readback failed.
+        let disabled = set(before & !ENGINES);
+        let restored = set(before | PFIFO);
+        disabled && restored
+    }
+
+    /// Teardown only. Low byte: drain (1), unbind (2), or GR idle (4).
+    /// Bit 8 confirms the pulse. Bits 9/10/11/12 flag an unconfirmed TSG,
+    /// runlist preempt, CCSR unbind or scheduler restore. Bits 31:16 are updates.
+    #[inline(never)]
+    fn reset_gp100_channel_hardware(&self, reason: u32) -> bool {
+        let mut result = 0;
+        if self.arch_mode == EngineArchMode::Pascal(ChipId::Gp100)
+            && self.has_gp107_graphics()
+            && self.pulse_gp100_engines()
+        {
+            result = 1 << 8;
+            self.clear_pfifo_pbdma_intrs_dropping_mmu_faults();
+            let pending = self.fifo_pending_flags(self.used_runlists);
+            result |= pending;
+            if pending == 0 {
+                if !self.unbind_tracked_channels() {
+                    result |= 1 << 11;
+                } else if !self.clear_sched_disable_mask(self.used_runlists) {
+                    result |= 1 << 12;
+                }
+            }
+        }
+        // SAFETY: `pci` is the live device of this engine; a note only stores the two words.
+        unsafe { nv_rs_bringup_note(self.pci, 0x4c47_0343, reason | result) };
+        result == 1 << 8
     }
 
     fn copy_gr_context(
@@ -11260,19 +11472,23 @@ impl LiveEngine {
     /// recovery (`is_recovering`), which the trigger's record does: a real GR fault of another
     /// channel that lands there meanwhile is queued instead, and an unreadable record stays pending.
     #[inline(never)]
-    fn rc_trigger_engine_mmu_fault(&self, eng_reg: u64, is_recovering: &dyn Fn(u64) -> bool) {
-        const TRIGGER: u32 = 0x100;
-        let triggered_unit = 1u32 << (TRIGGER & 0x1f);
+    fn rc_trigger_engine_mmu_fault(
+        &self,
+        eng_reg: u64,
+        fault_id: u32,
+        is_recovering: &dyn Fn(u64) -> bool,
+    ) {
+        let triggered_unit = 1u32 << (fault_id & 0x1f);
         let capture = self.arch_mode.is_pascal() || self.arch_mode.is_maxwell();
         let uncaptured = if capture { self.queue_pascal_mmu_faults() } else { 0 };
-        self.wr32(eng_reg, TRIGGER);
+        self.wr32(eng_reg, 0x100 | (fault_id & 0x1f));
         for _ in 0..10_000 {
             if capture {
-                if let Some(fault_id) = self.read_pri_register(0x259c)
-                    && fault_id & triggered_unit != 0
+                if let Some(units) = self.read_pri_register(0x259c)
+                    && units & triggered_unit != 0
                 {
                     if uncaptured & triggered_unit == 0 {
-                        let record = 0x2800 + (TRIGGER & 0x1f) * 0x10;
+                        let record = 0x2800 + (fault_id & 0x1f) * 0x10;
                         match self.read_pri_register(record) {
                             Some(inst) if is_recovering(u64::from(inst & 0x0fff_ffff) << 12) => {
                                 self.wr32(0x259c, triggered_unit);
@@ -11286,12 +11502,12 @@ impl LiveEngine {
                     break;
                 }
             } else {
-                let fault_id = self.rd32(0x259c);
-                if fault_id == u32::MAX {
+                let units = self.rd32(0x259c);
+                if units == u32::MAX {
                     break;
                 }
-                if fault_id != 0 {
-                    self.wr32(0x259c, fault_id);
+                if units != 0 {
+                    self.wr32(0x259c, units);
                     break;
                 }
             }
@@ -11302,15 +11518,17 @@ impl LiveEngine {
     /// Clears post-fault PFIFO/PGRAPH (and, when `cancel_mmu_faults` is true, HUB MMU)
     /// exception interrupts, resets stuck PGRAPH ctxsw state (only when `allow_gr0_reset`
     /// is true, `is_faulting_context` confirms the resident context belongs to the faulting
-    /// TSG, and no uncaptured fatal exception is pending), preempts `runlist`, and
+    /// TSG, and no uncaptured fatal exception is pending), preempts `target.runlist`, and
     /// drains PGRAPH back to idle. Does NOT rearm the Linux IRQ handle; the caller
     /// rearms after dropping `&mut LiveEngine`. Any distinct fatal PGRAPH exception
     /// encountered before clearing is recorded into `follow_up`.
-    /// Returns `(gr_status_0x400700, fecs_ctx_0x409b00, eng_status_0x2640, gr_reset_in_flight)`.
+    /// When the engine cannot be told (`rc_engine_id`), only its fault trigger and the `0x262c`
+    /// clear are left out: a fault is never raised on an arbitrary engine of a shared runlist.
+    /// Returns `(gr_status_0x400700, fecs_ctx_0x409b00, eng_status, gr_reset_in_flight)`.
     #[inline(never)]
     pub fn rc_clear_engine_faults(
         &mut self,
-        runlist: u32,
+        target: RcTarget,
         cancel_mmu_faults: bool,
         allow_gr0_reset: bool,
         skip_inst_ptr: u64,
@@ -11322,12 +11540,24 @@ impl LiveEngine {
         if !self.active || self.pci.is_null() {
             return (0, 0, 0, false);
         }
+        let runlist = target.runlist;
         let mut gr_reset_in_flight = is_gr_reset_in_flight(self.pci);
-        let rl_bit = 1u32 << (runlist & 31);
+        if runlist >= MAX_RUNLISTS as u32 {
+            return (u32::MAX, u32::MAX, u32::MAX, gr_reset_in_flight);
+        }
+        let rl_bit = 1u32 << runlist;
         // 1. Disable scheduling on the faulting runlist (`0x2630`) with verified readback.
         let Some(orig_sched_disabled) = self.pause_runlist_for_rc(runlist) else {
             return (u32::MAX, u32::MAX, u32::MAX, gr_reset_in_flight);
         };
+
+        // Resolve the engine while scheduling is paused.
+        let engine_id = self.rc_engine_id(target);
+        let isolate = engine_id.and_then(|tag| {
+            let eng_reg =
+                nv_rs_core::gpu::gv100_ce_scrub::REG_PFIFO_ENG_FAULT_BASE + u64::from(tag) * 4;
+            Some((eng_reg, self.rc_engine_fault_id(tag)?))
+        });
 
         // 2. For MMU-fault recovery (`cancel_mmu_faults == true`), cancel any remaining
         //    stalled replayable faults if HUB fault bit (bit 9) is asserted, and clear
@@ -11365,31 +11595,31 @@ impl LiveEngine {
             PgraphClearStatus::IoError
         } else {
             self.rc_clear_pgraph_exceptions_into(
-                allow_gr0_reset,
+                allow_gr0_reset && (!self.arch_mode.is_pascal() || engine_id == Some(0)),
                 skip_inst_ptr,
                 follow_up.as_deref_mut(),
             )
         };
 
         // 3. Isolate the faulted engine in PFIFO (`_nv028316rm` -> `_nv028297rm`):
-        //    mask `NV_PFIFO_INTR_EN_0` bit 28 (`0x2140`), trigger `0x2a30 + eng*4 = 0x100`,
+        //    mask `NV_PFIFO_INTR_EN_0` bit 28 (`0x2140`), trigger `0x2a30 + eng*4 = 0x100 | fault id`,
         //    poll & W1C `0x259c`, then restore `0x2140`.
-        let eng_reg = 0x2a30u64 + u64::from(runlist & 31) * 4;
-        let saved_intr_en = self.rd32(0x2140);
-        if saved_intr_en == u32::MAX {
-            if runlist == 0 && (gr_reset_in_flight || is_gr_reset_in_flight(self.pci)) {
-                gr_reset_in_flight = true;
-                self.defer_sched_restore_after_gr_reset();
-            } else {
-                let _ = self.restore_runlist_after_rc(runlist, orig_sched_disabled);
-            }
-            return (u32::MAX, u32::MAX, u32::MAX, gr_reset_in_flight);
+        if let Some((eng_reg, fault_id)) = isolate {
+            let Some(saved_intr_en) = self.read_pri_register(0x2140) else {
+                if runlist == 0 && (gr_reset_in_flight || is_gr_reset_in_flight(self.pci)) {
+                    gr_reset_in_flight = true;
+                    self.defer_sched_restore_after_gr_reset();
+                } else {
+                    let _ = self.restore_runlist_after_rc(runlist, orig_sched_disabled);
+                }
+                return (u32::MAX, u32::MAX, u32::MAX, gr_reset_in_flight);
+            };
+            self.wr32(0x2140, saved_intr_en & 0xefff_ffff);
+            self.rc_trigger_engine_mmu_fault(eng_reg, fault_id, &|inst| {
+                inst == skip_inst_ptr || is_faulting_context(inst)
+            });
+            self.wr32(0x2140, saved_intr_en);
         }
-        self.wr32(0x2140, saved_intr_en & 0xefff_ffff);
-        self.rc_trigger_engine_mmu_fault(eng_reg, &|inst| {
-            inst == skip_inst_ptr || is_faulting_context(inst)
-        });
-        self.wr32(0x2140, saved_intr_en);
 
         // 4. Exact 580.178.04 `_nv033167rm` (`grHaltAndReset`): Step 1 already paused
         //    runlist scheduling (`SCHED_DISABLE`), so reading `FECS_CURRENT_CTX` (`0x409b00`)
@@ -11400,7 +11630,9 @@ impl LiveEngine {
         let shared_pgraph_vetoed = !allow_gr0_reset
             && (pre_clear == PgraphClearStatus::CaptureRefused
                 || self.has_unacknowledged_pgraph_intr());
-        let maybe_fecs_ctx = if !gr_reset_in_flight
+        // The runtime GR reset and scratch context below are GV100-specific.
+        let maybe_fecs_ctx = if !self.arch_mode.is_pascal()
+            && !gr_reset_in_flight
             && (allow_gr0_reset || runlist == 0)
             && pre_clear != PgraphClearStatus::CaptureRefused
             && !shared_pgraph_vetoed
@@ -11453,8 +11685,10 @@ impl LiveEngine {
         //    `_nv028126rm` / `_nv028124rm`: `0x262c = 1 << runlist`), clear
         //    `NV_PFB_PRI_MMU_FAULT_STATUS` (`0x100e60`, when `cancel_mmu_faults`), and
         //    invalidate MMU TLB. Keep Linux IRQ quiesced until recovery finishes.
-        self.wr32(eng_reg, 0);
-        self.wr32(0x262c, rl_bit);
+        if let Some((eng_reg, _)) = isolate {
+            self.wr32(eng_reg, 0);
+            self.wr32(0x262c, rl_bit);
+        }
         self.wr32(MMU_INVALIDATE_PDB_REG, 0);
         self.wr32(MMU_INVALIDATE_UPPER_REG, 0);
         if cancel_mmu_faults {
@@ -11482,26 +11716,55 @@ impl LiveEngine {
 
         // 6. Preempt the runlist (`0x2638`, skipped while runtime owns GR0 reset) and
         //    re-enable scheduling (`0x2630`).
-        if !gr_reset_in_flight {
-            self.wr32(RUNLIST_PREEMPT_REG, rl_bit);
-            for _ in 0..50_000 {
-                let v = self.rd32(RUNLIST_PREEMPT_REG);
-                if v == u32::MAX || (v & rl_bit) == 0 {
-                    break;
-                }
-                unsafe { nv_rs_os_busy_us(1) };
-            }
+        if !gr_reset_in_flight
+            && (!self.issue_rc_preempt(rl_bit) || !self.wait_runlist_preempt(rl_bit))
+        {
+            // Keep the journaled pause. Reclaim retries failed writes and waits
+            // for confirmation before allowing this runlist to run again.
+            #[cfg(not(nv_rs_edu_guest))]
+            crate::uvm_node::queue_rc_sched_restore_reclaim();
+            self.rc_ack_pfifo();
+            return (u32::MAX, u32::MAX, u32::MAX, gr_reset_in_flight);
         }
         if runlist == 0 && (gr_reset_in_flight || is_gr_reset_in_flight(self.pci)) {
             // Keep runlist 0 paused until the asynchronous runtime GR0 reset finishes so
             // already-resident TSGs are not scheduled onto GR0 mid-reset.
             gr_reset_in_flight = true;
             self.defer_sched_restore_after_gr_reset();
-        } else {
-            let _ = self.restore_runlist_after_rc(runlist, orig_sched_disabled);
+        } else if !self.restore_runlist_after_rc(runlist, orig_sched_disabled) {
+            self.rc_ack_pfifo();
+            return (u32::MAX, u32::MAX, u32::MAX, gr_reset_in_flight);
         }
 
         // 7. Acknowledge PFIFO runlist and top-level PFIFO interrupts.
+        self.rc_ack_pfifo();
+        let status_tag = if self.arch_mode.is_pascal() {
+            engine_id
+        } else {
+            Some(0)
+        };
+        let engine_status = |eng: &Self| {
+            status_tag.map_or(u32::MAX, |tag| {
+                eng.rd32(u64::from(nv_rs_core::fifo::load::ENGINE_STATUS + 8 * tag))
+            })
+        };
+        if gr_reset_in_flight {
+            (u32::MAX, u32::MAX, engine_status(self), true)
+        } else {
+            let _ = nv_rs_core::gpu::gr_golden::wait_gr_idle(self);
+            (
+                self.rd32(0x40_0700),
+                self.rd32(0x40_9b00),
+                engine_status(self),
+                false,
+            )
+        }
+    }
+
+    /// Step 7 of [`Self::rc_clear_engine_faults`], also when it could not be confirmed: an event
+    /// left pending would raise the interrupt again and again.
+    #[inline(never)]
+    fn rc_ack_pfifo(&self) {
         let rl_evt = self.rd32(0x2a00);
         if rl_evt != 0 && rl_evt != u32::MAX {
             self.wr32(0x2a00, rl_evt);
@@ -11517,17 +11780,6 @@ impl LiveEngine {
             }
         }
         self.flush_bus();
-        if gr_reset_in_flight {
-            (u32::MAX, u32::MAX, self.rd32(0x2640), true)
-        } else {
-            let _ = nv_rs_core::gpu::gr_golden::wait_gr_idle(self);
-            (
-                self.rd32(0x40_0700),
-                self.rd32(0x40_9b00),
-                self.rd32(0x2640),
-                false,
-            )
-        }
     }
 
     /// Maxwell and Pascal MMU faults: `NV_PFIFO_INTR_0` bit 28 with the faulting units in `0x259c` and
@@ -12279,7 +12531,10 @@ fn preempt_issue_guarded(
     write_preempt: impl FnOnce() -> bool,
 ) -> NvStatus {
     let v = read_preempt();
-    if v != u32::MAX && (v & (1 << 20)) != 0 {
+    if v == u32::MAX {
+        return status::INVALID_STATE;
+    }
+    if (v & (1 << 20)) != 0 {
         let st = preempt_wait_loop(timeout_us, read_preempt, delay_1us);
         if st != status::OK {
             return st;
@@ -18321,7 +18576,7 @@ mod tests {
             LIVE_PCI_IRQ.store(false, Ordering::Relaxed);
             assert_eq!((irq.pfifo(|p| p.pending), eng.irq_servicer.pfifo_left), (left, left));
             irq.pfifo(|p| p.pending = 0x8000_0001);
-            let _ = eng.rc_clear_engine_faults(0, false, false, 0, &|_| false, None);
+            let _ = eng.rc_clear_engine_faults(RcTarget::runlist(0), false, false, 0, &|_| false, None);
             assert_eq!(irq.pfifo(|p| p.pending), left);
         }
         // A channel stop that times out, while another program waits.
@@ -21270,7 +21525,7 @@ mod tests {
             let p = b.as_mut().unwrap();
             p.read_seq.insert(0x259c, reads.iter().copied().collect());
         });
-        eng.rc_trigger_engine_mmu_fault(0x2a30, &|inst| inst == RECOVERING_INST);
+        eng.rc_trigger_engine_mmu_fault(0x2a30, 0, &|inst| inst == RECOVERING_INST);
         RC_RING_FULL.with(|f| f.set(false));
         let writes = mock_writes_to(0x259c);
         eng.clear_and_free();
@@ -31699,7 +31954,7 @@ mod tests {
             m.plain_regs.insert(0x2640, 0x9009_d009);
             m.plain_regs.insert(0x2140, 0x1000_0000);
         });
-        let _ = eng.rc_clear_engine_faults(0, true, false, fault_inst, &is_faulting, None);
+        let _ = eng.rc_clear_engine_faults(RcTarget::runlist(0), true, false, fault_inst, &is_faulting, None);
         // SAFETY: reads the host-test reset call counter armed above.
         assert_eq!(unsafe { nv_rs_test_gr_reset_calls() }, 1);
         assert_eq!(mock.with(|m| m.sched_disabled & 1), 0);
@@ -31711,7 +31966,7 @@ mod tests {
             m.plain_regs.insert(0x40_9b00, other_ctx_word);
             m.plain_regs.insert(0x40_0700, 0x0124_2081);
         });
-        let _ = eng.rc_clear_engine_faults(0, true, false, fault_inst, &is_faulting, None);
+        let _ = eng.rc_clear_engine_faults(RcTarget::runlist(0), true, false, fault_inst, &is_faulting, None);
         // SAFETY: reads the host-test reset call counter armed above.
         assert_eq!(unsafe { nv_rs_test_gr_reset_calls() }, 0);
         assert_eq!(mock.with(|m| m.sched_disabled & 1), 0);
@@ -31736,7 +31991,7 @@ mod tests {
         assert_eq!(eng.scrub_ce.pending_sched_orig_mask & 1, 0);
 
         let (gr_s, fecs_s, eng_s, _) =
-            eng.rc_clear_engine_faults(0, true, false, fault_inst, &is_faulting, None);
+            eng.rc_clear_engine_faults(RcTarget::runlist(0), true, false, fault_inst, &is_faulting, None);
         assert_eq!((gr_s, fecs_s, eng_s), (u32::MAX, u32::MAX, u32::MAX));
         // SAFETY: reads the host-test reset call counter armed above.
         assert_eq!(unsafe { nv_rs_test_gr_reset_calls() }, 0);
@@ -31877,7 +32132,7 @@ mod tests {
             m.plain_regs.insert(0x2140, 0x1000_0000);
         });
         let (_, _, _, in_flight_out) =
-            eng.rc_clear_engine_faults(0, true, false, fault_inst, &is_faulting, None);
+            eng.rc_clear_engine_faults(RcTarget::runlist(0), true, false, fault_inst, &is_faulting, None);
         assert!(in_flight_out);
         assert_eq!(mock.with(|m| m.sched_disabled & 1), 1);
         assert_eq!(eng.scrub_ce.pending_sched_restore_mask & 1, 1);
@@ -31897,7 +32152,7 @@ mod tests {
             m.plain_regs.insert(TSG_PREEMPT_REG, 1 << 20);
             m.plain_regs.insert(0x2140, 0x1000_0000);
         });
-        let _ = eng.rc_clear_engine_faults(0, true, false, fault_inst, &is_faulting, None);
+        let _ = eng.rc_clear_engine_faults(RcTarget::runlist(0), true, false, fault_inst, &is_faulting, None);
         // SAFETY: reads host-test GR reset call counter.
         assert_eq!(unsafe { nv_rs_test_gr_reset_calls() }, 1);
         assert_eq!(mock.with(|m| m.sched_disabled & 1), 0);
@@ -31943,7 +32198,7 @@ mod tests {
                 std::collections::VecDeque::from([u32::MAX, 0x0020_0000]),
             );
         });
-        let _ = eng.rc_clear_engine_faults(0, true, false, fault_inst, &is_faulting, None);
+        let _ = eng.rc_clear_engine_faults(RcTarget::runlist(0), true, false, fault_inst, &is_faulting, None);
         // SAFETY: reads host-test GR reset call counter.
         assert_eq!(unsafe { nv_rs_test_gr_reset_calls() }, 0);
         assert_eq!(mock.with(|m| m.sched_disabled & 1), 0);

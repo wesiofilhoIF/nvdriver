@@ -92,6 +92,8 @@ unsafe extern "C" {
     #[cfg(all(not(test), not(nv_rs_edu_guest)))]
     fn nv_rs_hwmon_invalidate_volt(gpu_id: u32);
     fn nv_rs_rmapi_set_power_cap_mw(gpu_id: u32, power_cap_mw: u32);
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_gp100_pwr_cap() -> u32;
     #[cfg(not(any(test, feature = "host")))]
     fn nv_rs_rmapi_set_laptop_tgp_status(
         gpu_id: u32,
@@ -7675,6 +7677,7 @@ pub(crate) unsafe fn gp100_plan_state(
             return;
         };
         facts.gp100_plan = plan;
+        facts.gp100_pwr_cap_on = plan && nv_rs_gp100_pwr_cap() != 0;
         facts.gp100_plan_held = held.is_some();
         let [gpc, xbar, sys] = nv_rs_core::gpu::gp100_clock_domains::shown_clocks(held);
         facts.live_gpc_khz = gpc;
@@ -7794,8 +7797,8 @@ pub(crate) unsafe fn update_live_telemetry(
                 f.live_nvd_khz = khz;
             }
             clocks.gpc_khz
-        } else if f.gp100_plan_held {
-            (f.live_gpc_khz != 0).then_some(f.live_gpc_khz)
+        } else if f.gp100_plan_held && f.live_gpc_khz != 0 {
+            Some(f.live_gpc_khz)
         } else {
             let read_nafll_khz = |reg: u64| -> Option<u32> {
                 nv_rs_core::gpu::nafll_clock::decode_nafll_khz(f.boot0, rd(reg))
@@ -8962,6 +8965,7 @@ fn clear_runtime_facts(facts: &mut nv_rs_core::rmapi::gpu::GpuFacts, gp107: bool
     // asked for and any latched `gp100_safety_fault` are kept.
     if facts.is_gp100() {
         facts.gp100_plan = false;
+        facts.gp100_pwr_cap_on = false;
         facts.gp100_plan_held = false;
         facts.live_gpc_khz = 0;
         facts.live_xbar_khz = 0;
@@ -11420,11 +11424,16 @@ unsafe fn rc_recover_fault_inner(
                         && !mmu_already_cancelled
                         && xid_code != nv_rs_core::gpu::rc_recovery::xid::GR_EXCEPTION;
                     let rl = res.map_or(0, |(_, _, r, _)| r);
+                    let target = crate::rmapi_engine::RcTarget {
+                        runlist: rl,
+                        tsg: res.map(|(_, group_id, _, _)| group_id),
+                        gr_exception: xid_code == nv_rs_core::gpu::rc_recovery::xid::GR_EXCEPTION,
+                    };
                     let has_live_owner = res.is_some();
                     let diag = {
                         let table = &node.classes.channels;
                         eng.rc_clear_engine_faults(
-                            rl,
+                            target,
                             cancel_mmu,
                             allow_gr0_reset,
                             inst_ptr,
@@ -17241,7 +17250,7 @@ unsafe fn execute(
             escape,
             control_node,
         };
-        // stock divergence SD-92: refuse new GP100 compute starts once gp100_safety_fault latches.
+        // stock divergence SD-2277a: refuse new GP100 compute starts once gp100_safety_fault latches.
         #[cfg(not(nv_rs_edu_guest))]
         if escape == nv_rs_core::rmapi::escape::RM_ALLOC && top.len() >= 0x20 {
             let class = nv_rs_core::le::idx::u32(top, 12);

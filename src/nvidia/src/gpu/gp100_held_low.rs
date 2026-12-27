@@ -1,6 +1,6 @@
 //! GP100 (Tesla P100): a limit move (up, or downward `Order::ClockFirst` under `Droop`) that is
 //! taken as arrived although its GPC clock stays just under the rung asked for ("held low",
-//! report 52 / SD-93).
+//! report 52 / SD-2277b).
 //!
 //! What was seen: card 0a, hot (73 to 76 C) and loaded under a 150 W cap, holds 762.5 mV at
 //! both rung 0x2d (1252 MHz, GPC2 2505000 kHz) and rung 0x2e (1265 MHz, 2531000 kHz). Asked to
@@ -53,7 +53,7 @@
 //! else (lower, between the two rungs, not steady, the boot value) is not arrived, as
 //! before. Nothing is requested that the plan does not request on a cool card.
 //!
-//! Limit moves under NAFLL load droop (`Droop`, stock divergence SD-93). What was seen
+//! Limit moves under NAFLL load droop (`Droop`, stock divergence SD-2277b). What was seen
 //! (2026-12-26): on Tesla P100-PCIE-16GB (`0000:07:00.0`, `LADDER_07`), during sustained 99%
 //! LLM inference at 74 to 75 C, recovering upward from thermal throttling (`405 -> 1328 MHz` or
 //! `405 -> 1189 MHz`), Pascal's NAFLL frequency-vs-voltage/temperature droop settles steadily at
@@ -335,7 +335,7 @@ pub fn stage_held_low(twin: u32, stage: u32, span: &Span, run: &Span) -> bool {
 }
 
 /// A limit move (up or down) under NAFLL load droop (`Rtos::pending`; see the module
-/// documentation, stock divergence SD-93): the floor clock it may settle down to, its target
+/// documentation, stock divergence SD-2277b): the floor clock it may settle down to, its target
 /// clock, and the tail run of steady samples inside `[floor, target + tolerance(target)]`. At
 /// most 64 bytes, so the kernel moves it without a `memcpy`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

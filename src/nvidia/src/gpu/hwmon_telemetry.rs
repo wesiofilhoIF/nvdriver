@@ -1932,4 +1932,18 @@ mod tests {
         assert_eq!(filtered.temp_hotspot_mc, 0);
         assert_eq!(filtered.temp_mem_mc, 86_000);
     }
+
+    #[test]
+    fn sensor_celsius_accepts_only_plausible_temperatures() {
+        assert_eq!(sensor_celsius(0x0000_002a), Some(42));
+        assert_eq!(sensor_celsius(0x2000_002a), Some(42));
+        assert_eq!(sensor_celsius(1), Some(1));
+        assert_eq!(sensor_celsius(125), Some(125));
+        assert_eq!(sensor_celsius(0), None);
+        assert_eq!(sensor_celsius(126), None);
+        assert_eq!(sensor_celsius(0x1ff), None);
+        assert_eq!(sensor_celsius(0xbad0_0100), None);
+        assert_eq!(sensor_celsius(0xbadf_1301), None);
+        assert_eq!(sensor_celsius(u32::MAX), None);
+    }
 }

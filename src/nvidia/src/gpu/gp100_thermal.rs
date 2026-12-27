@@ -30,7 +30,7 @@
 //! own checked move (`Rtos::follow_limit`), at the next hold tick that gets the node lock.
 //!
 //! When a clock plan climbs above `soft_start`, a non-emergency adaptive second tier
-//! (`SoftCeiling`, stock divergence SD-94) sits below the hard threshold:
+//! (`SoftCeiling`, stock divergence SD-2277c) sits below the hard threshold:
 //! - Standard profile (`passive = false`: cards `0a`, `09`, and sparse `01`/`02`/`03` under
 //!   `Stock`): `TRIP_READINGS` readings in a row at or above `threshold_c - SOFT_BELOW_C` engage
 //!   at `soft_start` (from `soft_bounds`, up to `SOFT_START_MAX_KHZ`, `974.5 MHz` doubled on the
@@ -137,12 +137,12 @@ pub const PASSIVE_STEP_UP_COOL_BELOW_C: u32 = 6;
 pub const PASSIVE_STEP_UP_COOL_MW: u32 = 95_000;
 pub const PASSIVE_STEP_UP_FAST_RUNGS: usize = 4;
 
-/// Cards configured for the power-aware passive `SoftCeiling` profile (stock divergence SD-94).
+/// Cards configured for the power-aware passive `SoftCeiling` profile (stock divergence SD-2277c).
 pub const fn passive_soft_card(domain: u16, bus: u8, device: u8, function: u8) -> bool {
     matches!((domain, bus, device, function), (0, 0x07, 0, 0))
 }
 
-/// Power-reading state extracted from `RecentPower` (stock divergence SD-94).
+/// Power-reading state extracted from `RecentPower` (stock divergence SD-2277c).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PowerState {
     /// Fresh hardware power readings from the current rung.
@@ -228,7 +228,7 @@ impl RecentPower {
     }
 }
 
-/// Rung bounds and profile selector for `SoftCeiling::reading_with` (stock divergence SD-94).
+/// Rung bounds and profile selector for `SoftCeiling::reading_with` (stock divergence SD-2277c).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SoftConfig {
     pub soft_start: usize,
@@ -250,7 +250,7 @@ impl SoftConfig {
     }
 }
 
-/// Returns `(soft_start, soft_min)` for the adaptive soft thermal tier (stock divergence SD-94).
+/// Returns `(soft_start, soft_min)` for the adaptive soft thermal tier (stock divergence SD-2277c).
 ///
 /// On sparse ladders where `floor == 0` (no rung between 405 MHz and 797 MHz), returns
 /// `(plan_top, plan_top)` so the soft tier never drops to 405 MHz.
@@ -263,7 +263,7 @@ pub fn soft_bounds(rungs: &[Rung], plan_top: usize, floor: usize) -> (usize, usi
     (start, floor)
 }
 
-/// Builds the `SoftConfig` for a card's ladder (stock divergence SD-94).
+/// Builds the `SoftConfig` for a card's ladder (stock divergence SD-2277c).
 ///
 /// Non-passive cards and ladders with `soft_start <= 1` keep the standard S8 configuration.
 /// Passive cards extend `soft_min` down to rung `1` (reserving rung `0` strictly for hard
@@ -472,7 +472,7 @@ fn compact(rung: usize) -> u16 {
     rung.min(usize::from(NONE - 1)) as u16
 }
 
-/// The non-emergency adaptive soft thermal ceiling of one GPU (stock divergence SD-94).
+/// The non-emergency adaptive soft thermal ceiling of one GPU (stock divergence SD-2277c).
 /// Intentionally kept as a separate compact state machine from `Ceiling` so `Ceiling`'s hard
 /// emergency and fail-closed sensor-loss contract stays untouched and strictly isolated from
 /// the non-emergency soft tier. Small, so the kernel writes it in one piece.
@@ -623,7 +623,7 @@ impl SoftCeiling {
     }
 
     /// One reading at `now_ms` using either the standard (`!config.passive`) or power-aware
-    /// passive (`config.passive`) soft thermal profile (stock divergence SD-94).
+    /// passive (`config.passive`) soft thermal profile (stock divergence SD-2277c).
     #[allow(clippy::too_many_arguments)]
     pub fn reading_with(
         &mut self,
@@ -913,7 +913,7 @@ impl SoftCeiling {
     }
 }
 
-/// Two-hop voltage safety guard at move-command time (stock divergence SD-94): when a
+/// Two-hop voltage safety guard at move-command time (stock divergence SD-2277c): when a
 /// non-idle, non-emergency move on a passive card starts above `soft_start`, clamp targets below
 /// `power_floor` to `power_floor` so high-voltage drops first land on the flat 700/706.25 mV
 /// plateau before moving below 797 MHz.
@@ -932,7 +932,7 @@ pub const fn clamp_passive_move(
     }
 }
 
-/// Computes `(lowered, safety_ceiling)` for `Rtos::follow_limit` (stock divergence SD-94).
+/// Computes `(lowered, safety_ceiling)` for `Rtos::follow_limit` (stock divergence SD-2277c).
 ///
 /// `gov_plan` and `gov_up` are the plan ceiling and `UpFailures` ceiling already passed through
 /// `gp100_power_cap::Governor::apply` by the caller. The soft thermal tier is applied only once

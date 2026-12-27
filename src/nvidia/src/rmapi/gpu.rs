@@ -3146,6 +3146,9 @@ pub struct GpuFacts {
     pub gp100_inforom: Option<&'static crate::gpu::gp100_inforom::Gp100InfoRom>,
     /// GP100: true while the PMU clock plan is active on this card (`nvidia-smi -ac`/`-rac`).
     pub gp100_plan: bool,
+    /// GP100: true while `gp100_plan` is active AND `gp100_pwr_cap` is enabled, so `nvidia-smi -pl`
+    /// is enforced by the host power-cap governor (`has_power_governor`, SD-155).
+    pub gp100_pwr_cap_on: bool,
     /// GP100: true only while the PMU clock plan is actively holding a rung.
     pub gp100_plan_held: bool,
     /// GP100: application clock requested via vpstate controls (`0x2080e0a6`/`0x2080e086`).
@@ -3612,6 +3615,7 @@ impl GpuFacts {
             gpu_name: [0; 64],
             gp100_inforom: None,
             gp100_plan: false,
+            gp100_pwr_cap_on: false,
             gp100_plan_held: false,
             gp100_safety_fault: false,
             gp100_app_clock: crate::gpu::gp100_app_clock::AppClock::DEFAULT,
@@ -3968,11 +3972,13 @@ impl GpuFacts {
         let [architecture, implementation, _] = self.arch();
         (architecture, implementation) == (0x140, 0)
     }
-    /// Does this driver hold the GPU to the power limit of `nvidia-smi -pl`? Only the runtime
-    /// engine of GV100 does (`PowerCapGovernor`), so not with `runtime_engines=0`. A chip that
-    /// gets a governor is added here. GPUs with GSP-RM do not come here.
+    /// Does this driver hold the GPU to the power limit of `nvidia-smi -pl`? On pre-GSP GPUs,
+    /// the GV100 runtime engine (`PowerCapGovernor`) and the GP100 clock plan with `gp100_pwr_cap`
+    /// enabled (`gp100_power_cap`) enforce it. A chip that gets a governor is added here. GPUs
+    /// with GSP-RM do not come here.
     pub fn has_power_governor(&self) -> bool {
-        self.is_gv100() && self.gv100_gr_static_info_loaded
+        (self.is_gv100() && self.gv100_gr_static_info_loaded)
+            || (self.is_gp100() && self.gp100_plan && self.gp100_pwr_cap_on)
     }
     /// The framebuffer region that `0x20801320` reports: the client heap, whose size `HEAP_SIZE` of
     /// `0x20801303` also gives, and the number of L2 partitions. `None` while no engine runs, or if

@@ -16736,6 +16736,39 @@ fn a_board_without_a_policy_and_a_governor_refuses_a_power_limit() {
     }
 }
 
+/// A GP100 with an active clock plan and `gp100_pwr_cap=1` accepts `nvidia-smi -pl 210`,
+/// rejects limits above its 250 W ceiling, and feeds 210 W into `gp100_power_cap::active_cap`.
+/// Without `gp100_pwr_cap_on` (or without the plan), it still refuses with `NOT_SUPPORTED`.
+#[test]
+fn gp100_with_active_plan_and_power_cap_accepts_210w_limit() {
+    let ask = |sub: &mut Gp100Subdevice, cmd: u32, mw: u32| {
+        let mut params = std::vec![1, 0xfe, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        params[4..8].copy_from_slice(&mw.to_le_bytes());
+        let status = sub.control(cmd, &mut params);
+        (status, word(&params, 4))
+    };
+    let mut sub = Gp100Subdevice::with_chip(0x1300_00a1, 0x15f8_10de);
+    let set = CMD_PMGR_PWR_POLICY_IDX_LIMIT_ARB_INPUT_SET;
+    // Plan running without gp100_pwr_cap: still refused (SD-155).
+    sub.facts().gp100_plan = true;
+    sub.facts().gp100_pwr_cap_on = false;
+    assert!(!sub.facts().has_power_governor());
+    assert_eq!(ask(&mut sub, set, 210_000).0, 0x56);
+
+    // Plan running with gp100_pwr_cap=1: accepts 210 W, rejects 251 W.
+    sub.facts().gp100_pwr_cap_on = true;
+    assert!(sub.facts().has_power_governor());
+    assert_eq!(ask(&mut sub, set, 210_000).0, 0);
+    assert_eq!(sub.facts().power_limit_mw, 210_000);
+    let limits = sub.facts().pwr_limits();
+    assert_eq!(
+        crate::gpu::gp100_power_cap::active_cap(sub.facts().power_limit_mw, limits.default_mw),
+        Some(210_000)
+    );
+    assert_eq!(ask(&mut sub, set, 251_000).0, 0x1f);
+    assert_eq!(sub.facts().power_limit_mw, 210_000);
+}
+
 /// The control prologue's flag checks (`_nv056312rm` -> `_nv054096rm`) on the native path, for
 /// a user caller without and with administrator rights on Maxwell, Pascal and Volta.
 #[test]

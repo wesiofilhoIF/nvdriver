@@ -136,7 +136,9 @@ impl LinuxRegistry {
             return Err(Error::Key);
         }
         nv_rs_core::le::idx::copy(&mut buffer[..name.len()], name);
-        let name = CStr::from_bytes_until_nul(&buffer).map_err(|_| Error::Key)?;
+        let nul = buffer.iter().position(|&b| b == 0).ok_or(Error::Key)?;
+        // SAFETY: `nul` is the first NUL byte in `buffer`, so `buffer[..=nul]` is NUL-terminated with no interior NUL.
+        let name = unsafe { CStr::from_bytes_with_nul_unchecked(&buffer[..=nul]) };
         let result = self.read_dword_base(parent, name)?;
         self.last = Some((key, result.status));
         Ok(result)

@@ -253,9 +253,9 @@ pub enum AfterLimitMove {
     /// first and stops at the arrival watch, before its voltage request
     /// (`gp100_operating_point::triplet`), so the regulators are still at the rung held: the
     /// way back raises the clock at that voltage. `gp100_move_watch::after_leg` overrides this
-    /// for failed emergency downward moves (SD-93), and `Rtos::leg_ended` applies
+    /// for failed emergency downward moves (SD-2277b), and `Rtos::leg_ended` applies
     /// `gp100_move_watch::thermal_down_fallback` on non-emergency downward moves ending
-    /// `Outcome::NotArrived` while `from > thermal_ceiling` (SD-94).
+    /// `Outcome::NotArrived` while `from > thermal_ceiling` (SD-2277c).
     Back,
     /// A move down whose clock arrived but whose rails did not read back: its voltage request
     /// was sent, the regulators may be anywhere between: the failure path (`release`).

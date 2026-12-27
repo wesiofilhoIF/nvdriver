@@ -3084,20 +3084,23 @@ fn serve_gp107_runtime(
             crate::gp100_pmu_i2c::report_preflight(pci);
         }
         // GP100 with the clock plan held: answer the vpstate controls and show the held rung
-        // from the first client on (the park loop's ticks keep both current).
+        // from the first client on (the park loop's ticks keep both current). Acquire the RM API
+        // node lock once for both initial plan state and any latched safety fault so removal
+        // under `nv_rs_rmapi_node_lock` cannot race `GpuFacts`.
         let held = hold.as_deref().filter(|hold| hold.holding()).map(|hold| hold.held_clocks());
-        if let Some(clocks) = held {
-            crate::rmapi_node::gp100_plan_state(pci, true, clocks);
-        }
-        if hold
+        let safety_fault = hold
             .as_deref()
-            .is_some_and(crate::gp107_firmware::Gp100Hold::safety_fault)
-        {
-            // SAFETY: `_api` holds the RM API lock (`nv_rs_rm_api_lock` -> `nv_rs_rmapi_node_lock`),
-            // and `pci` is live before the first client can submit `RM_ALLOC`.
-            nv_rs_rmapi_node_lock();
-            crate::rmapi_node::gp100_set_safety_fault(pci, true);
-            nv_rs_rmapi_node_unlock();
+            .is_some_and(crate::gp107_firmware::Gp100Hold::safety_fault);
+        if held.is_some() || safety_fault {
+            // SAFETY: `_api` holds `nv_rs_rm_api_lock`, which ranks above `nv_rs_rmapi_node_lock`.
+            crate::rmapi_node::with_rmapi_node_lock_from_api(&mut || {
+                if let Some(clocks) = held {
+                    crate::rmapi_node::gp100_plan_state(pci, true, clocks);
+                }
+                if safety_fault {
+                    crate::rmapi_node::gp100_set_safety_fault(pci, true);
+                }
+            });
         }
         // GP100 board power (`gp100_pwr_sensor`): parameter, board, PMU plan and VBIOS layout
         // checks here (PROM reads only); the I2C port is first touched in the park loop.
@@ -4393,10 +4396,14 @@ fn boot_maxwell_pascal_pre_gsp_inner(
             // wired and tested so no unserviced hardware source can fire on shared
             // INTx or remain armed across quiesce. `LiveEngine::activate_legacy`
             // immediately binds and arms the storm-guarded `PFIFO | PGRAPH` servicer
-            // (scheduling a bounded delayed retry on transient failure). Declared
-            // before `_api` so teardown runs `deactivate_runtime` -> drop `_api` ->
-            // clear `COLD_IRQ_HANDLE` -> `nv_rs_irq_close_notify`.
-            let _pascal_irq = if profile.id.is_pascal() {
+            // (scheduling a bounded delayed retry on transient failure). GP102 keeps
+            // its own GR/CE MSI owner in `gp102_events`; the other Pascal chips use
+            // this cold registration. Declared before `_api` so teardown runs
+            // `deactivate_runtime` -> drop `_api` -> clear `COLD_IRQ_HANDLE` ->
+            // `nv_rs_irq_close_notify`.
+            let _pascal_irq = if profile.id.is_pascal()
+                && profile.id != nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp102
+            {
                 // Reserve the deferred-close slot OUTSIDE `LockedGpuRegisters` so any
                 // table-full reclamation runs without violating the register-lock order.
                 let reserved_slot = crate::irq::reserve_deferred_close_slot(pci);

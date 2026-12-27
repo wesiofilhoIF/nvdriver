@@ -314,7 +314,7 @@ pub struct AfterLeg {
 ///   failure path directly without `Then::Back` (`rung: Some(from)` on `Outcome::NotArrived`
 ///   since voltage was unsent, `rung: Some(to)` on `Outcome::Rails`); otherwise the way back
 ///   when `after_limit_move` says so (unless `Rtos::leg_ended` applies `thermal_down_fallback`,
-///   stock divergence SD-94, on a non-emergency downward move ending `Outcome::NotArrived` while
+///   stock divergence SD-2277c, on a non-emergency downward move ending `Outcome::NotArrived` while
 ///   `leg.from > thermal_ceiling`), the failure path otherwise, the card taken as at `to` either
 ///   way; refused unsent 3 (blocked); an error 4 (the rung unchanged; the failure path unless
 ///   the guard latched);
@@ -406,7 +406,7 @@ pub const fn after_leg(leg: LimitLeg, end: LegEnd) -> AfterLeg {
 }
 
 /// What to do instead of `Then::Back` when a non-emergency downward limit move misses its
-/// clock (`Outcome::NotArrived`) while `leg.from > thermal_ceiling` (stock divergence SD-94).
+/// clock (`Outcome::NotArrived`) while `leg.from > thermal_ceiling` (stock divergence SD-2277c).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ThermalDownFallback {
     /// Leave `after_leg`'s decision alone.
@@ -419,7 +419,7 @@ pub enum ThermalDownFallback {
 
 /// Decides whether a missed non-emergency downward limit move while `leg.from > thermal_ceiling`
 /// should step directly to `floor` or fail closed instead of climbing back up hot via `Then::Back`
-/// (stock divergence SD-94).
+/// (stock divergence SD-2277c).
 pub const fn thermal_down_fallback(
     leg: LimitLeg,
     end: LegEnd,

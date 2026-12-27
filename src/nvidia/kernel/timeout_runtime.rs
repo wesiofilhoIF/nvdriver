@@ -392,7 +392,9 @@ impl<D> config::registry::Read for RegistryIo<'_, D> {
             return Err(NvStatus(0x40));
         }
         nv_rs_core::le::idx::copy(&mut bytes[..name.len()], name);
-        let name = core::ffi::CStr::from_bytes_until_nul(&bytes).map_err(|_| NvStatus(0x40))?;
+        let nul = bytes.iter().position(|&b| b == 0).ok_or(NvStatus(0x40))?;
+        // SAFETY: `nul` is the first NUL byte in `bytes`, so `bytes[..=nul]` is NUL-terminated with no interior NUL.
+        let name = unsafe { core::ffi::CStr::from_bytes_with_nul_unchecked(&bytes[..=nul]) };
         let mut complete =
             crate::registry::CompleteDwordRegistry::new(self.base, self.parent, self.nbsi);
         let result = complete.read(name);

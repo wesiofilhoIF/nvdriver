@@ -572,7 +572,7 @@ pub(crate) mod note {
     /// move; 5 a limit move taken as arrived, held low, after `RUNG_HELD_LOW`), the ms the move
     /// took (under the node lock), the rung the card is at. Not arrived or rails on a move
     /// up, not arrived on a non-emergency move down: `LIMIT_BACK` follows, except on a
-    /// non-emergency move down with outcome 1 while `from > thermal_ceiling` (SD-94), where
+    /// non-emergency move down with outcome 1 while `from > thermal_ceiling` (SD-2277c), where
     /// `thermal_down_fallback` steps straight to `floor` (`LIMIT_MOVE`/`LIMIT_DONE`) or fails
     /// closed into `HOLD_END` (reason 4). Rails on a move down, or not arrived on an emergency
     /// move down (descends from `from` without `LIMIT_BACK`): `HOLD_END` (reason 4) follows,
@@ -587,7 +587,7 @@ pub(crate) mod note {
     /// After a non-emergency limit move that was sent and did not arrive (`LIMIT_DONE` outcome
     /// 1 on a move up or non-emergency move down with `from <= thermal_ceiling`, or 2 on a move
     /// up; failed sent emergency downward moves and missed non-emergency downward moves with
-    /// `from > thermal_ceiling` under SD-94 step to `floor` or release directly instead), the
+    /// `from > thermal_ceiling` under SD-2277c step to `floor` or release directly instead), the
     /// checked move back to the rung held before
     /// (clocks first after a move up, voltage first after a move down), 4 values: the rung
     /// that failed, the outcome of the move back (as `LIMIT_DONE`), the ms since the failed
@@ -625,7 +625,7 @@ pub(crate) mod note {
     /// longest gap in ms. Nothing else changes.
     pub const RUNG_WATCH: u32 = 0x4c47_03de;
     /// A limit move taken as arrived although its clock stayed just under the rung
-    /// (`gp100_held_low`, stock divergence SD-93: `Low`, an upward move where the two rungs
+    /// (`gp100_held_low`, stock divergence SD-2277b: `Low`, an upward move where the two rungs
     /// have the same rails, every request and sample answered 0, the watch ran its full time,
     /// and every sample was steady between the origin's clock less 0.2 % and the target's
     /// clock less 0.2 %; or `Droop`, an upward `Order::VoltageFirst` or downward
@@ -3993,7 +3993,7 @@ impl Rtos {
     }
 
     /// Finishes a downward `Order::ClockFirst` limit move accepted under NAFLL load droop
-    /// (`gp100_held_low::Droop`, stock divergence SD-93): sends the remaining voltage step and
+    /// (`gp100_held_low::Droop`, stock divergence SD-2277b): sends the remaining voltage step and
     /// verifies all four rail readings against `target.rails`, failing closed to
     /// `Moved::Sent(target, Outcome::Rails)` if either fails. Out of line so `missed_move`
     /// keeps its stack frame inside the kernel 1024-byte gate.
@@ -4541,7 +4541,7 @@ impl Rtos {
     }
 
     /// Records a fresh board power reading (mW) for the power-aware passive `SoftCeiling`
-    /// (stock divergence SD-94). Skips readings taken while a move is in flight so cached
+    /// (stock divergence SD-2277c). Skips readings taken while a move is in flight so cached
     /// pre-move power is never re-stamped as fresh.
     pub(crate) fn record_power(&mut self, reading_mw: Option<u32>) {
         if self.watching() {
@@ -4619,7 +4619,7 @@ impl Rtos {
     }
 
     /// The 2-tier thermal ceiling (`gp100_thermal::Ceiling` and `SoftCeiling`, stock divergence
-    /// SD-94): one reading of the GPU temperature sensor, once a second from the park loop while
+    /// SD-2277c): one reading of the GPU temperature sensor, once a second from the park loop while
     /// the plan holds. Read only, without the node lock or the register lock (as
     /// `publish_temperature_only`), so a busy ioctl stream cannot starve it; only the move it asks
     /// for waits for the next hold tick (`follow_limit`). Every change is noted (`THERMAL`) with
@@ -4650,7 +4650,7 @@ impl Rtos {
                 .map_or(true, |c| (self.rung as usize) <= c);
         let now = now_ms();
         let decision = self.thermal.reading(celsius, now);
-        // stock divergence SD-94: evaluate soft ceiling after hard ceiling so `hard_engaged`
+        // stock divergence SD-2277c: evaluate soft ceiling after hard ceiling so `hard_engaged`
         // reflects the current tick and arms staged Hard -> Soft recovery (preserving any lower
         // already-walked soft rung).
         let soft_decision = if has_soft {
@@ -4780,7 +4780,7 @@ impl Rtos {
     }
 
     /// `(soft_config, has_soft, hard_floor)` for the 2-tier thermal ceiling
-    /// (stock divergence SD-94).
+    /// (stock divergence SD-2277c).
     fn thermal_policy(&self, plan: &Plan) -> (gp100_thermal::SoftConfig, bool, usize) {
         let power_floor = gp100_app_clock::floor_rung(plan.rungs);
         let config =
@@ -4871,7 +4871,7 @@ impl Rtos {
     ///   otherwise the failure path, `release`, from where the card is
     ///   (`rung_after_failed_back`);
     /// - a non-emergency move down whose clock did not arrive (clocks first: its voltage was
-    ///   not sent yet): when `from > thermal_ceiling` (SD-94), `thermal_down_fallback` steps
+    ///   not sent yet): when `from > thermal_ceiling` (SD-2277c), `thermal_down_fallback` steps
     ///   straight to `floor` (or fails closed into `release` if already trying `floor` or if
     ///   the floor step is refused unsent) instead of climbing back up hot; otherwise one
     ///   checked move back to the rung held before (voltage first, the voltage still there),
@@ -4911,7 +4911,7 @@ impl Rtos {
         let idle = self.idle_watch.idle() && !stopped;
         let target = gp100_idle::target_limit(self.clock_limit, idle, plan.rungs[0].clocks[0]);
         // The power cap governor's ceiling too (`gp100_pwr_cap`), never above the others, the
-        // non-emergency adaptive soft thermal ceiling (`soft_thermal`, stock divergence SD-94),
+        // non-emergency adaptive soft thermal ceiling (`soft_thermal`, stock divergence SD-2277c),
         // and the hard thermal ceiling (`thermal`: guaranteed emergency `hard_floor = 0` when
         // `has_soft`, else `power_floor`, while hot or sensor reading lost). `effective_ceilings`
         // applies `soft_thermal` only once `from <= safety_ceiling` so soft step-downs always
@@ -5061,7 +5061,7 @@ impl Rtos {
     }
 
     /// The end of a leg (`gp100_move_watch::after_leg`): the rung, the blocked rung, the
-    /// ceiling or `failed_down`, `LIMIT_DONE` or `LIMIT_BACK`, then the SD-94
+    /// ceiling or `failed_down`, `LIMIT_DONE` or `LIMIT_BACK`, then the SD-2277c
     /// `thermal_down_fallback` (when `from > thermal_ceiling`: step straight to `floor`,
     /// releasing if that step is refused unsent while `self.rung == from`, or fail closed into
     /// `release`) or the way back (`leg_begin`) when it follows. Frees the request buffer
@@ -5131,7 +5131,7 @@ impl Rtos {
             }
             Then::Back | Then::Release | Then::Tripped => {}
         }
-        // stock divergence SD-94: do not climb back up hot via `Then::Back` when a non-emergency
+        // stock divergence SD-2277c: do not climb back up hot via `Then::Back` when a non-emergency
         // downward move misses its clock while `leg.from > thermal_ceiling` (idle drops at or
         // below `thermal_ceiling` keep `Then::Back` + `IDLE_OFF`).
         let (_soft_config, _has_soft, hard_floor) = self.thermal_policy(plan);
@@ -6062,7 +6062,7 @@ enum Moved {
     /// A move whose clock stayed steady just under the rung, every request answered 0, both
     /// rails verified at their targets (for a downward `Order::ClockFirst` `Droop` move,
     /// `finish_down_droop` sends the lower voltage and verifies target rails after origin
-    /// rails match): taken as arrived, held low (`gp100_held_low`, stock divergence SD-93).
+    /// rails match): taken as arrived, held low (`gp100_held_low`, stock divergence SD-2277b).
     /// Only a non-fallback limit move (`MoveCheck::Limit { back: false, .. }`; `Leg::Back`
     /// disables `Low`/`Droop`) and the plan's move to stage 1 (`plan_climb`) end so; every
     /// other caller treats it as `Sent`.
