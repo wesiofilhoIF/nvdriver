@@ -2686,6 +2686,43 @@ impl PreparedFirmware {
                 result
             });
         if let Err(Gp107RuntimeError::Uncertain(error)) = result {
+            // The runtime could not be quiesced cleanly and this cycle is about to be
+            // retained (quarantined until reboot). A held clock plan would otherwise
+            // die unsupervised: nothing ticks the hold once this worker exits, the
+            // SoftCeiling/limit/power-cap enforcement stops with it, and the board can
+            // sit at the last commanded rung in D0 - system suspend refuses while the
+            // firmware is quarantined, so it stays powered. End the hold through the
+            // hold machinery's OWN recorded fallbacks, never a new clock/voltage
+            // sequence: with the register lock re-acquired, `abort_hold_with_io`
+            // retires the guard, resets the PMU, restores both regulators
+            // best-effort to the boot snapshot (verified, with RESTORE notes), shuts
+            // the transport down and records HOLD_END(Failure) plus the safety fault -
+            // exactly the degradation ladder `Gp100Hold::tick` runs when its own I/O
+            // fails (`handle_aperture_close_error`). When the lock cannot be taken at
+            // all, `abort_hold_no_io` ends the hold in software alone; unlike the tick
+            // path there is no later poll to retry here, so every lock failure gets
+            // the no-I/O floor instead of only -ENODEV. No register write is attempted
+            // without the lock. New compute starts stay refused regardless: the
+            // retained reservation pins the firmware quarantine that gates opens
+            // (-EIO) and runtime start (-EBUSY), and the graceful PMU stop and ACR
+            // unload inside cycle.stop() remain deferred with the retained backing,
+            // as before - touching shared firmware state under unverified ownership is
+            // what this branch must not guess.
+            // SAFETY: `lease` is live for this call; the guard is taken after `run()`
+            // returned and is dropped before the reservation is retained. This worker
+            // task is the only accessor (ApiGuard held, park loop finished).
+            match unsafe { lease.lock_register_io() } {
+                Ok(mut guard) => {
+                    if let Some(rtos) = cycle.rtos.as_mut() {
+                        rtos.get().abort_hold_with_io(&mut guard);
+                    }
+                }
+                Err(_) => {
+                    if let Some(rtos) = cycle.rtos.as_mut() {
+                        rtos.get().abort_hold_no_io();
+                    }
+                }
+            }
             reservation.retain(allocation);
             return Err(Fatal(error));
         }
