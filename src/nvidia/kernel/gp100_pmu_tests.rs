@@ -125,16 +125,89 @@ fn allocate_pins_the_documented_idle_state_and_consumes_the_synthetic_wpr() {
     let _ = unsafe { fixture_pci_close(token2) };
 }
 
-/// A real production call, not a model: `Rtos::abort_hold_no_io`
+/// Plumbing probe for the live-harness effort: prove (or disprove) that a real
+/// `LockedGpuRegisters` can be acquired over a fixture token and route production
+/// register access into the dma-mock emulation - the coupling every IO-touching
+/// Rtos primitive needs. Deliberately tiny so a failure here pinpoints the seam.
+#[test]
+fn lease_guard_reaches_the_emulated_registers() {
+    use crate::gpu::{
+        GpuLease, ProbeInfo, nv_rs_gpu_prepare_owned, nv_rs_gpu_release_driver,
+        nv_rs_gpu_set_probe_identity,
+    };
+    unsafe extern "C" {
+        fn fixture_mmio_enable();
+        fn fixture_mmio_disable();
+        fn fixture_mmio_set(offset: u64, value: u32);
+    }
+    unsafe extern "C" fn noop_destroy(_: *mut c_void) {}
+    unsafe extern "C" fn noop_retry(_: *mut c_void) {}
+    unsafe extern "C" fn ok_lock(_: *mut c_void) -> i32 {
+        0
+    }
+    unsafe extern "C" fn noop_unlock(_: *mut c_void) {}
+
+    let token = unsafe { fixture_pci_create() };
+    assert!(!token.is_null());
+    unsafe {
+        fixture_mmio_enable();
+        fixture_mmio_set(0x200, 0x0000_2100); // PMC_ENABLE-ish word we can read back
+    }
+    let info = ProbeInfo {
+        vendor: 0x10de,
+        device: 0x1c20,
+        subvendor: 0x10de,
+        subdevice: 0x1c20,
+        boot0: 0x1360_00a1,
+        boot1: 0,
+        boot42: 0x1360_0000,
+    };
+    let mut storage = core::mem::MaybeUninit::uninit();
+    let gpu = storage.as_mut_ptr();
+    // SAFETY: serialized single-threaded kernel-unit process; `gpu` stays live until
+    // `nv_rs_gpu_release_driver` below and `token` outlives it.
+    let prepared = unsafe {
+        nv_rs_gpu_prepare_owned(
+            token,
+            &info,
+            gpu,
+            token,
+            Some(noop_destroy),
+            Some(noop_retry),
+            Some(ok_lock),
+            Some(noop_unlock),
+        )
+    };
+    assert_eq!(prepared, 0, "prepare_owned must accept the fixture token");
+    assert_eq!(unsafe { nv_rs_gpu_set_probe_identity(gpu, 0, 1, 0, 0, 0) }, 0);
+    // SAFETY: `gpu` was initialized by prepare_owned above.
+    let lease = unsafe { GpuLease::acquire_pinned(gpu) }.expect("acquire test GPU lease");
+    // SAFETY: `gpu` was initialized by prepare_owned above and stays live until
+    // `nv_rs_gpu_release_driver`; this single-threaded fixture process owns it.
+    let mut guard = unsafe { lease.lock_register_io() }.expect("lock_register_io");
+    let word = guard.read(0x200).expect("emulated read routes to the fixture");
+    assert_eq!(word, 0x0000_2100, "the guard sees the injected register value");
+    drop(guard);
+    drop(lease);
+    // SAFETY: releases the test-prepared KernelGpu after dropping the lease.
+    unsafe {
+        nv_rs_gpu_release_driver(gpu);
+        fixture_mmio_disable();
+        fixture_pci_close(token);
+    }
+}
+
 /// (gp100_pmu.rs:5519-5530), the documented zero-register-I/O floor for ending a
 /// hold. Fault injection here is state-level - fields of the allocated Rtos -
 /// which is exactly what this primitive consumes (no Aperture, no transport, no
-/// guard involved on its paths). What it proves: calling it while NOT holding is
-/// a verified no-op, and an injected active hold ends cleanly in software only
-/// (holding/ctrl_on cleared, safety fault latched through the existing
-/// latch_safety_fault path). It proves NOTHING about rails, clocks or
-/// temperature - those paths need register IO and firmware this harness does not
-/// model, and latch/gating is never thermal protection.
+/// guard involved on its paths). What it proves, precisely: calling it while NOT
+/// holding is a no-op; an injected active hold clears `holding` AND a pre-set
+/// `ctrl_on`, and latches the safety fault through the existing
+/// latch_safety_fault path. What it does NOT prove: guard retirement or watch
+/// buffer cleanup doing anything meaningful (a fresh allocation leaves both empty,
+/// so their paths run over null/empty state), any register IO (the primitive
+/// performs none by contract), and nothing about rails, clocks or temperature.
+/// Latch/gating is never characterized as thermal protection.
 #[test]
 fn abort_hold_no_io_ends_an_injected_hold_in_software_only() {
     let token = unsafe { fixture_pci_create() };
@@ -149,12 +222,17 @@ fn abort_hold_no_io_ends_an_injected_hold_in_software_only() {
     rtos.abort_hold_no_io();
     assert!(!rtos.holding && !rtos.safety_fault);
     // Injected active hold (state-level injection): the software-only ending runs.
-    // rung_mhz bounds its lookup (:4218-4224), so a rung with no fixture ladder
-    // table resolves to 0 MHz safely.
+    // ctrl_on is PRE-SET so its clearing assertion has teeth instead of passing on
+    // a default-false field; guard/buffer cleanup is deliberately not asserted (a
+    // fresh allocation leaves them empty - see the doc above). rung_mhz bounds its
+    // lookup (:4218-4224), so a rung with no fixture ladder table resolves to
+    // 0 MHz safely.
     rtos.holding = true;
+    rtos.ctrl_on = true;
     rtos.rung = 3;
     rtos.abort_hold_no_io();
-    assert!(!rtos.holding && !rtos.ctrl_on);
+    assert!(!rtos.holding, "the hold ends");
+    assert!(!rtos.ctrl_on, "controllers-off flag cleared by the ending");
     assert!(rtos.safety_fault, "finish_aborted_hold latches the safety fault");
     drop(storage);
     let _ = unsafe { fixture_pci_close(token) };
