@@ -1,17 +1,34 @@
-"""Runtime PM refusal (pci_driver.c): a Pascal suspend that refuses D3hot entry must
-leave the GPU powered, and its resume rollback must not force D3hot on still-owned hardware.
+"""Runtime/system PM refusal (pci_driver.c): what a suspend that refuses D3hot entry must
+leave behind, and what its rollback may and may not touch.
 
-Regression for the review finding that `nv_rs_pm_suspend_alive()` refused entry for an
-unretired signed Pascal runtime while the caller's automatic `nv_rs_pmops_runtime_resume()`
-rollback still ran `nv_rs_pm_power_on_and_verify()`, whose unretired-Pascal guard pushed the
-device into D3hot with Bus Master disabled although suspend never entered low power and the
-DMA drain was never proven. Stock's dynamic-power wrapper (nv.c:4861-4922 and
-rm_transition_dynamic_power in nv-kernel.o_binary, SHA-256 43d59d12...) returns the
-transition error and leaves the GPU powered; it never forces a low-power state on failure.
+Regression coverage for two review findings:
+
+1. A Pascal runtime suspend that refused entry because the signed runtime did not retire
+   ran the caller's automatic ``nv_rs_pmops_runtime_resume()`` rollback; with the suspended
+   flags recorded before any power change, that rollback reached
+   ``nv_rs_pm_power_on_and_verify()``'s unretired-Pascal guard and forced the still-owned
+   device into D3hot with Bus Master disabled although suspend never entered low power and
+   the DMA drain was never proven. Stock returns the transition error and leaves the GPU
+   powered (nv.c:4861-4922; rm_transition_dynamic_power disassembly of nv-kernel.o_binary,
+   SHA-256 43d59d125312df2cfed9231deb1b77a4dd17fa142470a1f9e46e08eff9a046e5, REA objdump
+   evidence ev_7990fbed21a4b9c8354d8e4ed5012530e8d8de67f9e3c7504252584697c18c78). The
+   refusal rolls the PmState machine back through ``nv_rs_gpu_pm_suspend_rollback`` so the
+   resume rollback is a no-op and the device stays in D0.
+
+2. On the system-sleep path the attempt takes two adapter-level actions before the engine
+   teardown can refuse: ``nv_rs_modeset_notify_suspend()`` (marks the GPU suspended in
+   DISP_IRQS) and ``nv_rs_rmapi_revoke_runtime_userd()`` (closes USERD admission). Stock
+   pairs its modeset notifier only with the successful power restoration (nvidia_resume,
+   nv.c:4586-4591), and a refusal never gets there: the refused-entry rollback now pairs
+   the notifier back and reopens USERD admission through the unverified path
+   (``ready(false)`` never claims a verification that did not happen, and never touches a
+   PM-lost latch). Bus Master deliberately stays exactly as it was: the unretired runtime
+   still owns its DMA and firmware, and revoking Bus Master from a live owner would stall
+   its in-flight transactions.
 
 The fake PmState below models the real contract in src/nvidia/kernel/gpu.rs: the begin
-functions record the suspended flags before any power change, `nv_rs_gpu_pm_suspend_rollback`
-forgets them, and `nv_rs_gpu_pm_runtime_resume_begin` only performs while they are set.
+functions record the suspended flags before any power change, ``..._rollback`` forgets
+them, ``begin_resume`` only performs while they are set, and ``finish`` commits.
 """
 from pathlib import Path
 import re
@@ -32,13 +49,13 @@ PRELUDE = r"""
 #include <stdint.h>
 #include <stdio.h>
 typedef uint32_t u32;
-typedef int suspend_state_t;
 #define EIO 5
 #define EBUSY 16
 #define EAGAIN 11
-#define ENOSYS 38
 #define PCI_D0 0
 #define PCI_D3hot 3
+#define NV_RS_PM_ACTION_HIBERNATE 0u
+#define NV_RS_PM_ACTION_STANDBY   1u
 #define NV_RS_PM_QUARANTINE_NONE 0u
 #define NV_RS_PM_QUARANTINE_PERMANENT 2u
 #define NV_RS_PM_QUARANTINE_BOOT_IN_PROGRESS 3u
@@ -59,9 +76,10 @@ static struct nv_rs_gpu_owner g_owner;
 static struct nv_rs_pci g_lease;
 
 /* Fake PmState contract (src/nvidia/kernel/gpu.rs). */
+#define PM_FLAG_SUSPENDED 1u
 #define PM_FLAG_RUNTIME_SUSPENDED 4u
 static u32 pm_flags;
-static int rt_decision;
+static int rt_decision, sys_decision;
 
 /* Scenario controls and observations. */
 static bool lost, no_retire, gp107_retired, runtime_lost_flag;
@@ -70,6 +88,9 @@ static int stop_rc, save_error, set_power_error, enable_mem_error, bus_master_er
 static int stops, rollbacks, d3hot_calls, clear_master_calls, disable_device_calls;
 static int enable_mem_calls, restore_state_calls, saves, userd_revokes, userd_ready;
 static int engine_events, modeset_resumes, err_schedules, runtime_starts, gen_advances;
+static int modeset_suspend_notifies, finishes, forget_heap_zeroes, resume_fails;
+static int reconciles, err_flushes;
+static bool last_userd_lost, last_userd_verified;
 static bool master_enabled, device_enabled;
 
 static void *pci_get_drvdata(struct pci_dev *p) { (void)p; return &g_owner; }
@@ -92,6 +113,7 @@ static int nv_rs_pci_bus_master(struct nv_rs_pci *p, bool on)
 }
 static void nv_rs_pci_pm_resume_enter(struct nv_rs_pci *p) { (void)p; }
 static void nv_rs_pci_pm_resume_leave(struct nv_rs_pci *p) { (void)p; }
+static void nv_rs_pci_pm_runtime_err_flush(struct nv_rs_pci *p) { (void)p; err_flushes++; }
 #define nv_rs_pci_pm_runtime_err_schedule(pci, cb) \
     do { (void)(pci); (void)(cb); err_schedules++; } while (0)
 static int nv_rs_pm_runtime_can_retry(void) { return 1; }
@@ -127,6 +149,11 @@ static int pci_enable_device_mem(struct pci_dev *p)
 }
 static int pci_restore_state(struct pci_dev *p) { (void)p; restore_state_calls++; return 0; }
 
+static void pm_runtime_disable(struct device *d) { (void)d; reconciles++; }
+static void pm_runtime_enable(struct device *d) { (void)d; reconciles++; }
+static void pm_runtime_set_active(struct device *d) { (void)d; reconciles++; }
+static int pm_runtime_set_suspended(struct device *d) { (void)d; reconciles++; return 0; }
+
 static int nv_rs_gpu_owner_runtime_stop(struct nv_rs_gpu_owner *o)
 {
     (void)o;
@@ -160,6 +187,13 @@ static int nv_rs_gpu_pm_runtime_suspend(void *g, bool active, const bool *parked
     if (rt_decision == 1) pm_flags |= PM_FLAG_RUNTIME_SUSPENDED;
     return rt_decision;
 }
+static int nv_rs_gpu_pm_suspend_begin(void *g, u32 action, bool runtime_was_active, u32 *gpu_id)
+{
+    (void)g; (void)action; (void)runtime_was_active;
+    if (gpu_id) *gpu_id = 0x100;
+    if (sys_decision == 1) pm_flags |= PM_FLAG_SUSPENDED;
+    return sys_decision;
+}
 static void nv_rs_gpu_pm_suspend_rollback(void *g) { (void)g; pm_flags = 0; rollbacks++; }
 static int nv_rs_gpu_pm_runtime_resume_begin(void *g, u32 *flags)
 {
@@ -172,6 +206,26 @@ static void nv_rs_gpu_pm_runtime_resume_finish(void *g)
     (void)g;
     pm_flags &= ~PM_FLAG_RUNTIME_SUSPENDED;
 }
+static int nv_rs_gpu_pm_resume_begin(void *g, u32 *flags, u32 *gpu_id)
+{
+    (void)g;
+    if (gpu_id) *gpu_id = 0x100;
+    if (flags) *flags = 0;
+    return (pm_flags & PM_FLAG_SUSPENDED) != 0 ? 1 : 0;
+}
+static void nv_rs_gpu_pm_resume_finish(void *g)
+{
+    (void)g;
+    pm_flags &= ~PM_FLAG_SUSPENDED;
+    finishes++;
+}
+static void nv_rs_gpu_pm_resume_fail(void *g) { (void)g; resume_fails++; }
+static void nv_rs_gpu_pm_forget_heap_zero(u32 id) { (void)id; forget_heap_zeroes++; }
+static bool nv_rs_gpu_pm_is_suspended(const void *g)
+{
+    (void)g;
+    return (pm_flags & PM_FLAG_SUSPENDED) != 0;
+}
 static int nv_rs_gpu_pm_verify_alive(void *g) { (void)g; return lost ? -EIO : 0; }
 static u32 nv_rs_gpu_pm_quarantine_state(u32 id) { (void)id; return quarantine_value; }
 static int nv_rs_gpu_pm_retry_retained_cleanup(u32 id) { (void)id; return 0; }
@@ -179,9 +233,20 @@ static int nv_rs_gpu_pm_suspend_cleanup(u32 id, bool removing) { (void)id; (void
 static void nv_rs_gpu_pm_mark_suspend_teardown_skipped(u32 id) { (void)id; }
 static bool nv_rs_ga10x_asleep(u32 id) { (void)id; return false; }
 static u32 nv_rs_pdev_gpu_id(struct pci_dev *p) { (void)p; return 0x100; }
-static void nv_rs_rmapi_revoke_runtime_userd(u32 id, bool l) { (void)id; (void)l; userd_revokes++; }
-static void nv_rs_rmapi_runtime_userd_ready(u32 id, bool rdy) { (void)id; (void)rdy; userd_ready++; }
+static void nv_rs_rmapi_revoke_runtime_userd(u32 id, bool pm_lost)
+{
+    (void)id;
+    userd_revokes++;
+    last_userd_lost = pm_lost;
+}
+static void nv_rs_rmapi_runtime_userd_ready(u32 id, bool verified_pm_resume)
+{
+    (void)id;
+    userd_ready++;
+    last_userd_verified = verified_pm_resume;
+}
 static void nv_rs_rmapi_engine_events_later(void) { engine_events++; }
+static void nv_rs_modeset_notify_suspend(u32 id) { (void)id; modeset_suspend_notifies++; }
 static void nv_rs_modeset_notify_resume(u32 id) { (void)id; modeset_resumes++; }
 static bool nv_rs_runtime_engines(void) { return false; }
 static bool nv_rs_gpu_is_diagnostic_only(const void *g) { (void)g; return false; }
@@ -189,12 +254,15 @@ static bool nv_rs_gpu_is_diagnostic_only(const void *g) { (void)g; return false;
 static void reset(void)
 {
     lost = no_retire = gp107_retired = runtime_lost_flag = false;
+    last_userd_lost = last_userd_verified = false;
     quarantine_value = NV_RS_PM_QUARANTINE_NONE;
-    rt_decision = 1;
+    rt_decision = sys_decision = 1;
     stop_rc = save_error = set_power_error = enable_mem_error = bus_master_error = 0;
     stops = rollbacks = d3hot_calls = clear_master_calls = disable_device_calls = 0;
     enable_mem_calls = restore_state_calls = saves = userd_revokes = userd_ready = 0;
     engine_events = modeset_resumes = err_schedules = runtime_starts = gen_advances = 0;
+    modeset_suspend_notifies = finishes = forget_heap_zeroes = resume_fails = 0;
+    reconciles = err_flushes = 0;
     master_enabled = true;
     device_enabled = true;
     pm_flags = 0;
@@ -257,6 +325,34 @@ int main(void)
     assert(d3hot_calls == 1 && !master_enabled && !device_enabled);
     assert(err_schedules >= 1 && g_pdev.current_state == PCI_D3hot);
     assert(pm_flags & PM_FLAG_RUNTIME_SUSPENDED);
+
+    /* System-suspend refusal: the attempt took the modeset notifier and closed USERD
+     * admission before the refusal. The rolled-back state makes nv_rs_pm_do_resume() a
+     * no-op, so the refusal itself must pair the notifier back and reopen admission
+     * through the unverified path. Bus Master stays untouched: the unretired runtime
+     * still owns its DMA, and yanking it from a live owner would stall in-flight
+     * transactions. */
+    reset();
+    no_retire = true;
+    assert(nv_rs_pm_do_suspend(&g_pdev.dev, NV_RS_PM_ACTION_STANDBY) == -EIO);
+    assert(rollbacks == 1 && d3hot_calls == 0 && clear_master_calls == 0 && gen_advances == 0);
+    assert(g_pdev.current_state == PCI_D0 && master_enabled && device_enabled);
+    assert(modeset_suspend_notifies == 1 && modeset_resumes == 1);
+    assert(userd_revokes == 1 && !last_userd_lost);
+    assert(userd_ready == 1 && !last_userd_verified);
+    assert(pm_flags == 0 && reconciles == 0);
+
+    /* Control, partial entry failure on the system path: the flags stay recorded, so the
+     * unwind predicate excludes it and nv_rs_pm_do_resume()'s full restore performs the
+     * pairing itself (verified USERD ready + notifier + runtime PM reconciliation). */
+    reset();
+    save_error = -EIO;
+    assert(nv_rs_pm_do_suspend(&g_pdev.dev, NV_RS_PM_ACTION_STANDBY) == -EIO);
+    assert(rollbacks == 0 && saves == 1 && d3hot_calls == 0);
+    assert(modeset_suspend_notifies == 1 && modeset_resumes == 1);
+    assert(userd_revokes == 1 && userd_ready == 1 && last_userd_verified);
+    assert(master_enabled && device_enabled && g_pdev.current_state == PCI_D0);
+    assert(reconciles >= 1 && pm_flags == 0);
     return 0;
 }
 """
@@ -270,8 +366,10 @@ class RuntimePmPascalRefusal(unittest.TestCase):
             for name in (
                 "nv_rs_pm_return_to_d3hot", "nv_rs_pm_schedule_runtime_err_recovery",
                 "nv_rs_pm_enter_d3hot", "nv_rs_pm_suspend_alive", "nv_rs_pm_suspend_lost",
-                "nv_rs_pm_power_on_and_verify", "nv_rs_pmops_runtime_resume",
-                "nv_rs_pmops_runtime_suspend")
+                "nv_rs_pm_power_on_and_verify", "nv_rs_pm_flush_runtime_err_recovery",
+                "nv_rs_pm_mark_runtime_suspended_for_retry",
+                "nv_rs_pmops_runtime_resume", "nv_rs_pmops_runtime_suspend",
+                "nv_rs_pm_do_resume", "nv_rs_pm_do_suspend")
         ]
         with tempfile.TemporaryDirectory() as directory:
             program = Path(directory, "test")

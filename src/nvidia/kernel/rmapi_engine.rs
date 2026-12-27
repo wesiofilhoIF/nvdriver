@@ -9759,6 +9759,7 @@ impl LiveEngine {
         let mut runlist_preempt_issued = false;
         let mut recovery_ran = false;
         let mut gr_idle_clean = true;
+        let mut fifo_sweep_rejected = false;
         if self.active && !self.pci.is_null() {
             // Exact `_nv028267rm` teardown order (0x20 -> 0x10 -> 0x08/0x04 -> 0x01):
             // 1. Disable all channels ever bound/enabled (`0x800004 + 8*ch |= 0x800`).
@@ -9985,8 +9986,17 @@ impl LiveEngine {
             if gp100 && runlist_clean && gr_idle_clean
                 && self.fifo_pending_flags(self.used_runlists) != 0
             {
-                gr_idle_clean = self.reset_gp100_channel_hardware(8)
+                let confirmed = self.reset_gp100_channel_hardware(8)
                     && nv_rs_core::gpu::gr_golden::wait_gr_idle(self) == NvStatus::OK;
+                gr_idle_clean = confirmed;
+                // The sweep found work the scheduler-level drain missed. Until a
+                // confirmation succeeds, keep every journal the recheck needs:
+                // `used_runlists` drives the per-runlist PFIFO re-read (an emptied mask
+                // would sweep nothing and forget the bits that failed), the RC journals
+                // drive hold release, and the tracked TSG/channel lists drive preempt
+                // and unbind replay. Otherwise the retirement retry would verify against
+                // empty state and free the slot while engines still hold work.
+                fifo_sweep_rejected = !confirmed;
             }
         }
         runlist_clean &= scheduler_clean && channels_clean;
@@ -10142,7 +10152,12 @@ impl LiveEngine {
                 }
             }
         }
-        if runlist_clean {
+        // A rejected GP100 FIFO sweep keeps the retirement journals exactly as the
+        // unconfirmed state requires: `used_runlists` still names the runlists whose
+        // PFIFO pending bits failed confirmation, and the RC holds/tracked lists stay
+        // journalled for the retry replay. Only a clean (or fully confirmed) runlist
+        // retirement forgets them.
+        if runlist_clean && !fifo_sweep_rejected {
             self.used_runlists = 0;
             self.scrub_ce.unissued_preempt = 0;
             self.scrub_ce.pending_sched_restore_mask = 0;
@@ -10153,7 +10168,7 @@ impl LiveEngine {
         } else {
             self.clear_runtime_vecs_preserving_unconfirmed(
                 gr_idle_clean,
-                runlist_clean,
+                runlist_clean && !fifo_sweep_rejected,
                 quiesced && bar2_method_bufs_clean,
             );
         }
@@ -15249,6 +15264,13 @@ impl LiveEnginePool {
                         if scrub_busy || uvm_busy || runlists.has_client_entries(gid, rl) {
                             continue;
                         }
+                        // Same order as `retry_pending_rc_sched_restores`: skip runlist 0
+                        // while an asynchronous GR reset is in flight BEFORE touching the
+                        // preempt register, so reconciliation never issues a preempt into a
+                        // resetting GR.
+                        if rl == 0 && is_gr_reset_in_flight(eng.pci) {
+                            continue;
+                        }
                         // Releasing this hold resumes (or stops withholding) scheduling on
                         // the runlist, so it follows the shared release rule: reissue any
                         // unissued preempt and verify completion first. While unconfirmed the
@@ -15268,9 +15290,6 @@ impl LiveEnginePool {
                                 eng.scrub_ce.pending_sched_restore_mask &= !bit;
                                 eng.scrub_ce.pending_sched_orig_mask &= !bit;
                             }
-                            continue;
-                        }
-                        if rl == 0 && is_gr_reset_in_flight(eng.pci) {
                             continue;
                         }
                         let orig_disabled = (orig & bit) != 0;
@@ -35670,6 +35689,138 @@ mod tests {
         let _ = take_test_notes();
         let _retired = eng.deactivate();
         assert!(!eng.pt_quiescence_unconfirmed());
+    }
+
+    /// M3 regression: when the GP100 FIFO sweep rejects quiescence, the retirement
+    /// journals must survive — `used_runlists` names the runlists whose PFIFO pending
+    /// bits failed confirmation, and the tracked TSG/channel lists plus RC holds drive
+    /// the retry replay. Otherwise `retry_retirement()` re-checks against an emptied
+    /// mask (`fifo_pending_flags(0)` forgets every per-runlist bit) and frees the slot
+    /// while engines still hold work. Covers per-runlist pending bits, a failed status
+    /// read, and the later confirmation through the real retry entry point.
+    #[test]
+    fn gp100_deactivate_retry_keeps_runlist_journal_until_fifo_confirmed() {
+        let mock = MockPraminGuard::install();
+        let mut eng = LiveEngine::new();
+        eng.active = true;
+        eng.gpu_id = 7;
+        eng.pci = mock.pci();
+        eng.arch_mode = EngineArchMode::Pascal(ChipId::Gp100);
+        eng.gp107_graphics = Some(crate::gp107_firmware::Gp107RuntimeResources::test_gp100());
+        eng.used_runlists = 1 << 6;
+        assert!(eng.tracked_channels.push(1).is_some());
+        assert!(eng.tracked_tsgs.push(TsgTrack { tsg_id: 6, runlist: 6 }).is_some());
+        // Journaled RC holds on the same runlist: all must survive the rejection.
+        eng.scrub_ce.pending_sched_restore_mask = 1 << 6;
+        eng.scrub_ce.pending_sched_orig_mask = 0;
+        eng.scrub_ce.unissued_preempt = 1 << 6;
+        let eng_status6: u64 =
+            u64::from(legacy_fifo::NV_PFIFO_ENG_RUNLIST_STATUS_BASE) + 8 * 6;
+        mock.with(|m| {
+            m.latching_regs.push(SCHED_DISABLE_REG);
+            // PMC_ENABLE readable/writable so the channel-hardware reset pulse completes.
+            m.pmc_enable = Some(0);
+            m.plain_regs.insert(TSG_PREEMPT_REG, 0);
+            m.plain_regs.insert(RUNLIST_PREEMPT_REG, 0);
+            // Runlist 6 PFIFO status keeps reporting pending work.
+            m.plain_regs
+                .insert(eng_status6, legacy_fifo::NV_PFIFO_ENG_RUNLIST_PENDING_BIT);
+        });
+        let _ = take_test_notes();
+        // Phase 1: the scheduler-level drain completes, the sweep rejects quiescence,
+        // and every journal the recheck needs survives.
+        assert!(!eng.deactivate());
+        assert!(eng.pt_quiescence_unconfirmed());
+        assert_eq!(eng.used_runlists, 1 << 6);
+        assert_eq!(eng.scrub_ce.unissued_preempt, 1 << 6);
+        assert_eq!(eng.scrub_ce.pending_sched_restore_mask, 1 << 6);
+        assert!(!eng.tracked_channels.as_slice().is_empty());
+        assert!(!eng.tracked_tsgs.as_slice().is_empty());
+        let (_, value) = take_test_notes()
+            .into_iter()
+            .find(|(code, _)| *code == 0x4c47_0343)
+            .expect("GP100 final FIFO sweep note");
+        assert_eq!(value & 0xff, 8);
+        // Phase 2: a failed status read is still pending (fail-closed); the retry keeps
+        // the journals instead of sweeping an emptied mask.
+        mock.with(|m| {
+            m.plain_regs.insert(eng_status6, u32::MAX);
+        });
+        assert!(!eng.retry_retirement(mock.pci()));
+        assert!(eng.pt_quiescence_unconfirmed());
+        assert_eq!(eng.used_runlists, 1 << 6);
+        assert_eq!(eng.scrub_ce.unissued_preempt, 1 << 6);
+        // Phase 3: once the PFIFO status confirms drained, the same retry retires the
+        // engine and forgets the journals with it.
+        mock.with(|m| {
+            m.plain_regs.insert(eng_status6, 0);
+        });
+        assert!(eng.retry_retirement(mock.pci()));
+        assert!(!eng.pt_quiescence_unconfirmed());
+        assert_eq!(eng.used_runlists, 0);
+        assert_eq!(eng.scrub_ce.unissued_preempt, 0);
+        assert_eq!(eng.scrub_ce.pending_sched_restore_mask, 0);
+        assert!(eng.tracked_channels.as_slice().is_empty());
+        assert!(eng.tracked_tsgs.as_slice().is_empty());
+    }
+
+    /// M6 regression: reconciliation must skip runlist 0 while an asynchronous GR reset
+    /// is in flight BEFORE touching the preempt register — the same order
+    /// `retry_pending_rc_sched_restores` uses — so it never issues a preempt into a
+    /// resetting GR. Once the reset clears, the same hold releases through the verified
+    /// gate.
+    #[test]
+    fn ce_topology_reconcile_skips_runlist_zero_during_gr_reset_before_preempt() {
+        /// Restores the process-wide fixture even when an assertion panics mid-test, so
+        /// a failure here cannot strand later tests in the same shard with a phantom GR
+        /// reset in flight (`retry_pending_rc_sched_restores` skips runlist 0 for it).
+        struct GrResetInFlightGuard;
+        impl Drop for GrResetInFlightGuard {
+            fn drop(&mut self) {
+                // SAFETY: host fixture flag in tests/kernel-unit/ffi.c; the kernel-unit
+                // runner executes one test at a time per process.
+                unsafe { nv_rs_test_gr_reset_set_in_flight(false) };
+            }
+        }
+        struct DummyRunlists;
+        impl RunlistOwner for DummyRunlists {
+            fn submit_runlist(&self, _engine: &mut dyn Engine, _gpu: u32, _rl: u32) -> NvStatus {
+                status::OK
+            }
+        }
+        let mock = MockPraminGuard::install();
+        let mut pool = LiveEnginePool::new();
+        let eng = &mut pool.engines[0];
+        eng.active = true;
+        eng.nvlink_ready = true;
+        eng.gpu_id = 7;
+        eng.pci = mock.pci();
+        eng.arch_mode = EngineArchMode::VoltaGv100;
+        // GR runlist 0 hold with an unissued preempt: reachable for the gate only if the
+        // GR-in-flight skip comes too late.
+        eng.scrub_ce.pending_sched_restore_mask = 1;
+        eng.scrub_ce.pending_sched_orig_mask = 0;
+        eng.scrub_ce.unissued_preempt = 1;
+        mock.with(|m| {
+            m.latching_regs.push(SCHED_DISABLE_REG);
+            m.plain_regs.insert(SCHED_DISABLE_REG, 0);
+            // Preempt register reads clear: a too-late gate would issue and write it.
+            m.plain_regs.insert(RUNLIST_PREEMPT_REG, 0);
+        });
+        let runlists = DummyRunlists;
+        // GR reset in flight: no preempt write, hold and unissued bit untouched.
+        unsafe { nv_rs_test_gr_reset_set_in_flight(true) };
+        let _in_flight = GrResetInFlightGuard;
+        pool.retry_pending_ce_topology(&runlists, &mut |_| {});
+        assert_eq!(pool.engines[0].scrub_ce.pending_sched_restore_mask, 1);
+        assert_eq!(pool.engines[0].scrub_ce.unissued_preempt, 1);
+        assert!(!mock.with(|m| m.reg_writes.contains(&(RUNLIST_PREEMPT_REG, 1))));
+        drop(_in_flight);
+        // Reset finished: the very same hold now releases through the verified gate.
+        pool.retry_pending_ce_topology(&runlists, &mut |_| {});
+        assert_eq!(pool.engines[0].scrub_ce.pending_sched_restore_mask, 0);
+        assert_eq!(pool.engines[0].scrub_ce.unissued_preempt, 0);
+        assert!(mock.with(|m| m.reg_writes.contains(&(RUNLIST_PREEMPT_REG, 1))));
     }
 
     #[test]

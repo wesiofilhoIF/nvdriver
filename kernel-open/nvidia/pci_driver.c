@@ -741,8 +741,27 @@ static int nv_rs_pm_do_suspend(struct device *dev, u32 action)
     error = lost ? nv_rs_pm_suspend_lost(pdev, owner, gpu_id, false)
                  : nv_rs_pm_suspend_alive(pdev, owner, gpu_id, false);
 
-    if (error)
+    if (error) {
+        /* A refused entry (the signed Pascal runtime did not retire) rolled the PM state
+         * machine back before any power change, so nv_rs_pm_do_resume() below is a no-op
+         * for it and nobody else undoes what this attempt took. Stock pairs its modeset
+         * notifier with the successful power restoration only (nvidia_resume, nv.c:4586-4591),
+         * and a refusal never gets there: pair it back explicitly so a GPU that stayed
+         * running is not left marked suspended in DISP_IRQS, and reopen runtime USERD
+         * admission through the unverified path (ready(false) reopens admission only while
+         * no PM-lost latch is set; ready(true) would claim a BAR0/quarantine verification
+         * that never happened). Bus Master deliberately stays exactly as it was: the
+         * unretired runtime still owns its DMA and firmware, and revoking Bus Master from
+         * a live owner would stall its in-flight transactions — stock leaves the device
+         * untouched when a transition fails. Only the refusal rolls the flags back; a
+         * partial-entry failure keeps them for nv_rs_pm_do_resume()'s full restore (which
+         * performs both notifications itself on success). */
+        if (!lost && !nv_rs_gpu_pm_is_suspended(gpu)) {
+            nv_rs_modeset_notify_resume(gpu_id);
+            nv_rs_rmapi_runtime_userd_ready(gpu_id, false);
+        }
         nv_rs_pm_do_resume(dev);
+    }
     if (diagnostic_locked)
         nv_rs_gpu_owner_unlock_diagnostic_open(owner);
     return error ? -EIO : 0;
