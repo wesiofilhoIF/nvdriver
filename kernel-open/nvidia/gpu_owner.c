@@ -334,7 +334,7 @@ unsigned int nv_rs_gp100_util(void) { return gp100_util; }
 
 static unsigned int gp100_thermal_c;
 module_param(gp100_thermal_c, uint, 0400);
-MODULE_PARM_DESC(gp100_thermal_c, "Tesla P100 with the card's built-in clock plan held: the host's thermal ceiling is always on: 3 one-second readings in a row of the GPU temperature (the sensor nvidia-smi shows) at or above the threshold move the card to the floor rung (the highest point at or below 797 MHz: 784 MHz on the card at 0a, 759 MHz at 09, and rung 0 at 405 MHz on cards with no rung between 405 MHz and 797 MHz such as Tesla P100 0000:07:00.0; idle may still drop it lower) through the application clock limit's checked move, released after 30 s with every reading 5 C or more under the threshold; a lost or invalid temperature reading engages the same floor ceiling immediately (fail-closed) until valid readings return 5 C or more under the threshold for 30 s. The threshold is NVIDIA's GPU Slowdown Temp for the P100, 82 C; this parameter can only lower it, for a test: 50..82 = that value in C, anything else = 82 (default: 0, i.e. 82)");
+MODULE_PARM_DESC(gp100_thermal_c, "Tesla P100 with the card's built-in clock plan held: the host's 2-tier thermal ceiling is always on. Soft tier (non-emergency, when the plan climbed above plan.top): 3 one-second readings in a row of the GPU temperature (the sensor nvidia-smi shows) at or above threshold - 5 C (77 C at default 82 C) lower the clock ceiling to plan.top (at least the floor rung), released after at least 30 s with every reading at or below threshold - 10 C (5 C under the soft threshold). Hard tier (emergency): 3 one-second readings in a row at or above the threshold move the card to the floor rung (the highest point at or below 797 MHz: 784 MHz on the card at 0a, 759 MHz at 09, and rung 0 at 405 MHz on cards with no rung between 405 MHz and 797 MHz such as Tesla P100 0000:07:00.0; idle may still drop it lower) through the application clock limit's checked move, released after 30 s with every reading 5 C or more under the threshold; a lost or invalid temperature reading engages the same floor ceiling immediately (fail-closed) until valid readings return 5 C or more under the threshold for 30 s. When the hard ceiling engages or releases on a plan above plan.top, the soft tier stays armed for staged hard-to-soft recovery, holding plan.top for at least 30 s after a hard release until it completes its own cooldown at or below threshold - 10 C. The hard threshold is NVIDIA's GPU Slowdown Temp for the P100, 82 C; this parameter can only lower it, for a test: 50..82 = that value in C, anything else = 82 (default: 0, i.e. 82)");
 unsigned int nv_rs_gp100_thermal_c(void) { return gp100_thermal_c; }
 
 static unsigned int gp100_park_lock = 1;
@@ -3289,6 +3289,18 @@ void nv_rs_gp100_limit_log(struct nv_rs_pci *pci, u32 event, u32 a, u32 b, u32 c
         else
             dev_warn(device, "GP100 clock plan: the card holds %u MHz where the plan's first stage asks for %u MHz, with both regulators at that stage's voltage, at %u C (seen on a card that is warm when the module loads); the stage is held as it is and the plan's top stage is not tried until the module is reloaded\n",
                      b, a, c);
+        break;
+    case 14:
+        dev_info(device, "GP100 clock plan: GPU temperature %u C, at or above the soft thermal threshold %u C for 3 readings in a row; clock moves now go to at most %u MHz until it stays 5 C under the soft threshold for 30 s\n",
+                 a, b, c);
+        break;
+    case 15:
+        dev_info(device, "GP100 clock plan: GPU temperature %u C, 5 C or more under the soft thermal threshold %u C for 30 s; the soft thermal ceiling is released (it held for %u s)\n",
+                 a, b, c);
+        break;
+    case 16:
+        dev_warn(device, "GP100 clock plan: GPU temperature %u C, 5 C or more under the thermal threshold %u C for 30 s; hard thermal ceiling released (held %u s), holding soft ceiling until 5 C under the soft threshold for 30 s\n",
+                 a, b, c);
         break;
     default:
         dev_warn(device, "GP100 clock plan: limit move event %u (%u, %u, %u MHz)\n", event, a, b, c);

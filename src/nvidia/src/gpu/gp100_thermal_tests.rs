@@ -206,3 +206,299 @@ fn lost_while_engaged_from_overheat_preserves_engaged_ms_and_peak() {
 fn the_ceiling_stays_small() {
     assert!(core::mem::size_of::<Ceiling>() <= 64);
 }
+
+fn run_soft(
+    ceiling: &mut SoftCeiling,
+    start: u64,
+    readings: &[Option<u32>],
+    hard_engaged: bool,
+) -> Vec<(u64, SoftDecision)> {
+    readings
+        .iter()
+        .enumerate()
+        .map(|(index, &reading)| {
+            let now = start + 1000 * index as u64;
+            (now, ceiling.reading(reading, hard_engaged, now))
+        })
+        .filter(|(_, decision)| *decision != SoftDecision::None)
+        .collect()
+}
+
+#[test]
+fn soft_threshold_follows_hard_threshold_and_stays_small() {
+    assert_eq!(SoftCeiling::new(0).threshold(), 77);
+    assert_eq!(SoftCeiling::new(80).threshold(), 75);
+    assert_eq!(SoftCeiling::new(50).threshold(), 45);
+    assert_eq!(SoftCeiling::new(49).threshold(), 77);
+    assert_eq!(SoftCeiling::new(83).threshold(), 77);
+    assert_eq!(SoftCeiling::new(u32::MAX).threshold(), 77);
+    assert!(core::mem::size_of::<SoftCeiling>() <= 64);
+}
+
+#[test]
+fn soft_three_readings_engage_and_apply_never_raises_lower_ceiling() {
+    let mut soft = SoftCeiling::new(80);
+    let mut readings = std::vec![Some(74); 5];
+    readings.extend([Some(75), Some(76), Some(74), Some(75), Some(75)]);
+    assert!(run_soft(&mut soft, 0, &readings, false).is_empty());
+    assert!(!soft.engaged());
+    assert_eq!(soft.apply(3, 1), 3);
+    assert_eq!(
+        soft.reading(Some(75), false, 10_000),
+        SoftDecision::Engaged { celsius: 75 }
+    );
+    assert!(soft.engaged());
+    assert_eq!(soft.apply(3, 1), 1);
+    assert_eq!(soft.apply(1, 1), 1);
+    assert_eq!(soft.apply(0, 1), 0);
+}
+
+#[test]
+fn soft_release_needs_30_s_five_below_soft_threshold_and_handles_u32_max() {
+    let mut soft = SoftCeiling::new(80);
+    assert_eq!(
+        run_soft(&mut soft, 0, &[Some(76); 3], false),
+        [(2_000, SoftDecision::Engaged { celsius: 76 })]
+    );
+    assert!(soft.engaged());
+    // 71 C is not 5 C under 75 C: held.
+    assert!(run_soft(&mut soft, 3_000, &[Some(71); 60], false).is_empty());
+    // Build 29 s of cool-down at 70 C, then reset with 71 C.
+    assert!(run_soft(&mut soft, 63_000, &[Some(70); 30], false).is_empty());
+    assert_eq!(soft.reading(Some(71), false, 93_000), SoftDecision::None);
+    // Build 29 s of cool-down again, then reset with u32::MAX (no overflow/panic).
+    assert!(run_soft(&mut soft, 94_000, &[Some(70); 30], false).is_empty());
+    assert!(run_soft(&mut soft, 124_000, &[Some(u32::MAX); 35], false).is_empty());
+    assert!(soft.engaged());
+    // A full 30 s at 70 C now releases at the 31st reading.
+    assert!(run_soft(&mut soft, 159_000, &[Some(70); 30], false).is_empty());
+    assert_eq!(
+        soft.reading(Some(70), false, 189_000),
+        SoftDecision::Released {
+            celsius: 70,
+            peak: 255,
+            ms: 187_000,
+        }
+    );
+    assert!(!soft.engaged());
+}
+
+#[test]
+fn soft_staged_hard_to_soft_recovery_on_overheat_and_sensor_loss() {
+    // Jumping straight into hard overheat arms soft silently and holds soft_rung after hard
+    // releases at 75 C — and even when already <= 70 C at hard release.
+    let mut hard = Ceiling::new(80);
+    let mut soft = SoftCeiling::new(80);
+    let mut t = 0u64;
+    for _ in 0..3 {
+        let hard_decision = hard.reading(Some(80), t);
+        let soft_decision = soft.reading(Some(80), hard.engaged(), t);
+        assert_eq!(soft_decision, SoftDecision::None);
+        if t < 2_000 {
+            assert_eq!(hard_decision, Decision::None);
+        } else {
+            assert_eq!(hard_decision, Decision::Engaged { celsius: 80 });
+        }
+        t += 1_000;
+    }
+    assert!(hard.engaged());
+    assert!(soft.engaged());
+    // Cool at 75 C for 30 s: hard releases, soft stays engaged (75 C >= soft threshold).
+    for i in 0..31 {
+        let hard_decision = hard.reading(Some(75), t);
+        let soft_decision = soft.reading(Some(75), hard.engaged(), t);
+        assert_eq!(soft_decision, SoftDecision::None);
+        if i < 30 {
+            assert_eq!(hard_decision, Decision::None);
+        } else {
+            assert!(matches!(
+                hard_decision,
+                Decision::Released { celsius: 75, .. }
+            ));
+        }
+        t += 1_000;
+    }
+    assert!(!hard.engaged());
+    assert!(soft.engaged());
+    assert_eq!(soft.apply(3, 1), 1);
+    // Drop to 70 C: requires full 30 s (31 readings) before soft releases.
+    assert!(run_soft(&mut soft, t, &[Some(70); 30], false).is_empty());
+    assert!(soft.engaged());
+    assert_eq!(
+        soft.reading(Some(70), false, t + 30_000),
+        SoftDecision::Released {
+            celsius: 70,
+            peak: 80,
+            ms: (t + 30_000) - 2_000,
+        }
+    );
+    assert!(!soft.engaged());
+
+    // Sensor loss triggers hard immediately, arms soft silently, and holds soft_rung for a full
+    // 30 s even when temperature is already <= 70 C when hard releases.
+    let mut hard = Ceiling::new(80);
+    let mut soft = SoftCeiling::new(80);
+    assert_eq!(hard.reading(None, 0), Decision::Lost);
+    assert_eq!(soft.reading(None, hard.engaged(), 0), SoftDecision::None);
+    assert!(hard.engaged());
+    assert!(soft.engaged());
+    for i in 0..31 {
+        let now = 1_000 + 1_000 * i;
+        let hard_decision = hard.reading(Some(69), now);
+        let soft_decision = soft.reading(Some(69), hard.engaged(), now);
+        assert_eq!(soft_decision, SoftDecision::None);
+        if i < 30 {
+            assert_eq!(hard_decision, Decision::None);
+        } else {
+            assert!(matches!(
+                hard_decision,
+                Decision::Released { celsius: 69, .. }
+            ));
+        }
+    }
+    assert!(!hard.engaged());
+    assert!(soft.engaged());
+    assert_eq!(soft.apply(3, 1), 1);
+    // At 31_000 ms hard released and soft started cool_ms at 31_000 ms; 30 s later it releases.
+    assert!(run_soft(&mut soft, 32_000, &[Some(69); 29], false).is_empty());
+    assert!(soft.engaged());
+    assert_eq!(
+        soft.reading(Some(69), false, 61_000),
+        SoftDecision::Released {
+            celsius: 69,
+            peak: 69,
+            ms: 61_000,
+        }
+    );
+    assert!(!soft.engaged());
+}
+
+#[test]
+fn soft_none_while_hard_disengaged_resets_hot_and_cool_without_engaging() {
+    let mut soft = SoftCeiling::new(80);
+    // Two hot readings followed by None resets the hot streak and does not engage.
+    assert!(run_soft(
+        &mut soft,
+        0,
+        &[Some(75), Some(75), None, Some(75), Some(75)],
+        false
+    )
+    .is_empty());
+    assert!(!soft.engaged());
+    assert_eq!(
+        soft.reading(Some(75), false, 5_000),
+        SoftDecision::Engaged { celsius: 75 }
+    );
+    assert!(soft.engaged());
+    // 29 s of cool-down interrupted by None restarts the 30 s release wait.
+    assert!(run_soft(&mut soft, 6_000, &[Some(70); 30], false).is_empty());
+    assert_eq!(soft.reading(None, false, 36_000), SoftDecision::None);
+    assert!(soft.engaged());
+    assert!(run_soft(&mut soft, 37_000, &[Some(70); 30], false).is_empty());
+    assert!(soft.engaged());
+    assert_eq!(
+        soft.reading(Some(70), false, 67_000),
+        SoftDecision::Released {
+            celsius: 70,
+            peak: 75,
+            ms: 62_000,
+        }
+    );
+    assert!(!soft.engaged());
+}
+
+#[test]
+fn soft_already_engaged_escalation_to_hard_preserves_start_and_peak() {
+    let mut soft = SoftCeiling::new(80);
+    // Engage soft at t = 2_000 with peak 75 C.
+    assert_eq!(
+        run_soft(&mut soft, 0, &[Some(75); 3], false),
+        [(2_000, SoftDecision::Engaged { celsius: 75 })]
+    );
+    assert!(soft.engaged());
+    // Build 29 s of cool-down at 70 C (t = 3_000..=32_000).
+    assert!(run_soft(&mut soft, 3_000, &[Some(70); 30], false).is_empty());
+    // Escalate to hard with Some(81): updates peak, resets cool_ms, preserves engaged_ms.
+    assert_eq!(soft.reading(Some(81), true, 33_000), SoftDecision::None);
+    assert!(soft.engaged());
+    // Hard stays engaged with None: keeps peak 81 C, cool_ms remains reset.
+    assert_eq!(soft.reading(None, true, 34_000), SoftDecision::None);
+    assert!(soft.engaged());
+    // Drop hard: requires a full 30 s (31 readings) before releasing with original start & peak.
+    assert!(run_soft(&mut soft, 35_000, &[Some(70); 30], false).is_empty());
+    assert!(soft.engaged());
+    assert_eq!(
+        soft.reading(Some(70), false, 65_000),
+        SoftDecision::Released {
+            celsius: 70,
+            peak: 81,
+            ms: 63_000,
+        }
+    );
+    assert!(!soft.engaged());
+}
+
+#[test]
+fn effective_ceilings_never_turns_soft_step_into_emergency() {
+    use crate::gpu::gp100_app_clock::is_safety_reduction;
+
+    let (floor, soft_rung, plan_ceiling) = (0usize, 1usize, 3usize);
+    let soft_off = SoftCeiling::new(80);
+    let mut soft_on = SoftCeiling::new(80);
+    run_soft(&mut soft_on, 0, &[Some(75); 3], false);
+    assert!(soft_on.engaged());
+    let hard_off = Ceiling::new(80);
+    let mut hard_on = Ceiling::new(80);
+    run(&mut hard_on, 0, &[Some(80); 3]);
+    assert!(hard_on.engaged());
+
+    // Governor runs first when from = 3, gov = Some(2), soft = true, hard = false.
+    let (lowered, safety_ceiling) =
+        effective_ceilings(2, 2, 3, floor, soft_rung, &soft_on, &hard_off);
+    assert_eq!((lowered, safety_ceiling), (2, 2));
+    assert!(is_safety_reduction(3, lowered, safety_ceiling));
+
+    // Once at from = 2, soft steps to 1 strictly non-emergency.
+    let (lowered, safety_ceiling) =
+        effective_ceilings(2, 2, 2, floor, soft_rung, &soft_on, &hard_off);
+    assert_eq!((lowered, safety_ceiling), (1, 2));
+    assert!(!is_safety_reduction(2, lowered, safety_ceiling));
+
+    // Exhaustive check across every (from, gov_ceiling, soft_engaged, hard_engaged) combination.
+    for from in 0..=plan_ceiling {
+        for gov_ceiling in [None, Some(0), Some(1), Some(2), Some(3)] {
+            let gov_applied = gov_ceiling.map_or(plan_ceiling, |c| plan_ceiling.min(c));
+            for soft_engaged in [false, true] {
+                for hard_engaged in [false, true] {
+                    let soft = if soft_engaged { &soft_on } else { &soft_off };
+                    let hard = if hard_engaged { &hard_on } else { &hard_off };
+                    let (lowered, safety_ceiling) = effective_ceilings(
+                        gov_applied,
+                        gov_applied,
+                        from,
+                        floor,
+                        soft_rung,
+                        soft,
+                        hard,
+                    );
+                    let (lowered_no_soft, safety_no_soft) = effective_ceilings(
+                        gov_applied,
+                        gov_applied,
+                        from,
+                        floor,
+                        soft_rung,
+                        &soft_off,
+                        hard,
+                    );
+                    assert_eq!(safety_ceiling, safety_no_soft);
+                    if lowered < lowered_no_soft {
+                        assert!(
+                            !is_safety_reduction(from, lowered, safety_ceiling),
+                            "soft lowered {lowered_no_soft} -> {lowered} as emergency (from={from}, gov={gov_ceiling:?}, soft={soft_engaged}, hard={hard_engaged}, safety={safety_ceiling})"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}

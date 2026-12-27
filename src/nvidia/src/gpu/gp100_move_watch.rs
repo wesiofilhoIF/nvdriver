@@ -313,9 +313,11 @@ pub struct AfterLeg {
 ///   arrived 1, rails 2: on an emergency downward move (`leg.emergency && to < from`), the
 ///   failure path directly without `Then::Back` (`rung: Some(from)` on `Outcome::NotArrived`
 ///   since voltage was unsent, `rung: Some(to)` on `Outcome::Rails`); otherwise the way back
-///   when `after_limit_move` says so, the failure path otherwise, the card taken as at `to`
-///   either way; refused unsent 3 (blocked); an error 4 (the rung unchanged; the failure
-///   path unless the guard latched);
+///   when `after_limit_move` says so (unless `Rtos::leg_ended` applies `thermal_down_fallback`,
+///   stock divergence SD-94, on a non-emergency downward move ending `Outcome::NotArrived` while
+///   `leg.from > thermal_ceiling`), the failure path otherwise, the card taken as at `to` either
+///   way; refused unsent 3 (blocked); an error 4 (the rung unchanged; the failure path unless
+///   the guard latched);
 /// - way back: arrived 0 (`from` held, the failed rung blocked); otherwise its outcome, the
 ///   failure path from `rung_after_failed_back`; an error 4 as above.
 pub const fn after_leg(leg: LimitLeg, end: LegEnd) -> AfterLeg {
@@ -400,6 +402,53 @@ pub const fn after_leg(leg: LimitLeg, end: LegEnd) -> AfterLeg {
                 }
             }
         }
+    }
+}
+
+/// What to do instead of `Then::Back` when a non-emergency downward limit move misses its
+/// clock (`Outcome::NotArrived`) while `leg.from > thermal_ceiling` (stock divergence SD-94).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ThermalDownFallback {
+    /// Leave `after_leg`'s decision alone.
+    None,
+    /// Step straight from `from` down to `floor` instead of climbing back up hot.
+    StepToFloor(LimitLeg),
+    /// Already tried `floor` (or cannot go lower): fail closed into `release()`.
+    FailClosed,
+}
+
+/// Decides whether a missed non-emergency downward limit move while `leg.from > thermal_ceiling`
+/// should step directly to `floor` or fail closed instead of climbing back up hot via `Then::Back`
+/// (stock divergence SD-94).
+pub const fn thermal_down_fallback(
+    leg: LimitLeg,
+    end: LegEnd,
+    then: Then,
+    thermal_ceiling: usize,
+    floor: usize,
+) -> ThermalDownFallback {
+    if matches!(leg.leg, Leg::Limit)
+        && !leg.emergency
+        && leg.to < leg.from
+        && leg.from > thermal_ceiling
+        && matches!(then, Then::Back)
+        && matches!(end, LegEnd::Sent(Outcome::NotArrived))
+    {
+        if leg.to > floor && floor < leg.from {
+            ThermalDownFallback::StepToFloor(LimitLeg {
+                leg: Leg::Limit,
+                from: leg.from,
+                to: floor,
+                ceiling: leg.ceiling,
+                limit: leg.limit,
+                idle: false,
+                emergency: false,
+            })
+        } else {
+            ThermalDownFallback::FailClosed
+        }
+    } else {
+        ThermalDownFallback::None
     }
 }
 

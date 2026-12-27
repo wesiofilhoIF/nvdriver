@@ -731,3 +731,101 @@ fn failed_emergency_downward_move_releases_without_climbing_back() {
         after(Some(2), 1, Then::Back)
     );
 }
+
+#[test]
+fn thermal_down_fallback_avoids_hot_climb_back_and_loops() {
+    let down_to_1 = LimitLeg {
+        leg: Leg::Limit,
+        from: 3,
+        to: 1,
+        ceiling: 3,
+        limit: Some(1_594_000),
+        idle: false,
+        emergency: false,
+    };
+    let not_arrived = LegEnd::Sent(Outcome::NotArrived);
+    assert_eq!(
+        thermal_down_fallback(down_to_1, not_arrived, Then::Back, 1, 0),
+        ThermalDownFallback::StepToFloor(LimitLeg {
+            leg: Leg::Limit,
+            from: 3,
+            to: 0,
+            ceiling: 3,
+            limit: Some(1_594_000),
+            idle: false,
+            emergency: false,
+        })
+    );
+    // Already at floor (or target not above floor): fail closed instead of looping or climbing back.
+    let down_to_0 = LimitLeg { to: 0, ..down_to_1 };
+    assert_eq!(
+        thermal_down_fallback(down_to_0, not_arrived, Then::Back, 0, 0),
+        ThermalDownFallback::FailClosed
+    );
+    assert_eq!(
+        thermal_down_fallback(down_to_1, not_arrived, Then::Back, 0, 1),
+        ThermalDownFallback::FailClosed
+    );
+    // Idle drops when already at or below thermal_ceiling keep Then::Back + IDLE_OFF.
+    let idle_1_to_0 = LimitLeg {
+        leg: Leg::Limit,
+        from: 1,
+        to: 0,
+        ceiling: 1,
+        limit: Some(1_594_000),
+        idle: true,
+        emergency: false,
+    };
+    assert_eq!(
+        thermal_down_fallback(idle_1_to_0, not_arrived, Then::Back, 1, 0),
+        ThermalDownFallback::None
+    );
+    let idle_15_to_0 = LimitLeg {
+        leg: Leg::Limit,
+        from: 15,
+        to: 0,
+        ceiling: 15,
+        limit: Some(1_594_000),
+        idle: true,
+        emergency: false,
+    };
+    assert_eq!(
+        thermal_down_fallback(idle_15_to_0, not_arrived, Then::Back, 15, 15),
+        ThermalDownFallback::None
+    );
+    // Unchanged when thermal is disengaged, on Outcome::Rails, on upward moves, emergency moves,
+    // Leg::Back, or when after_leg did not pick Then::Back.
+    assert_eq!(
+        thermal_down_fallback(down_to_1, not_arrived, Then::Back, usize::MAX, 0),
+        ThermalDownFallback::None
+    );
+    assert_eq!(
+        thermal_down_fallback(down_to_1, LegEnd::Sent(Outcome::Rails), Then::Back, 0, 0),
+        ThermalDownFallback::None
+    );
+    let up = LimitLeg {
+        from: 1,
+        to: 3,
+        ..down_to_1
+    };
+    assert_eq!(
+        thermal_down_fallback(up, not_arrived, Then::Back, 0, 0),
+        ThermalDownFallback::None
+    );
+    let emergency = LimitLeg {
+        emergency: true,
+        ..down_to_1
+    };
+    assert_eq!(
+        thermal_down_fallback(emergency, not_arrived, Then::Back, 0, 0),
+        ThermalDownFallback::None
+    );
+    assert_eq!(
+        thermal_down_fallback(down_to_1.back(), not_arrived, Then::Back, 0, 0),
+        ThermalDownFallback::None
+    );
+    assert_eq!(
+        thermal_down_fallback(down_to_1, not_arrived, Then::Release, 0, 0),
+        ThermalDownFallback::None
+    );
+}

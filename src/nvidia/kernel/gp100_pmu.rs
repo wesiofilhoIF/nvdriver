@@ -46,7 +46,9 @@ use nv_rs_core::gpu::{
         self as ladder, AfterStage2, Ctrl, CtrlRefused, HoldEnd, HoldSamples, Hub, HubRefused, Left,
         Outcome, Perf, Plan, PlanTop, Rung,
     },
-    gp100_move_watch::{self as move_watch, AfterLeg, Leg, LegEnd, LimitLeg, Step, Then},
+    gp100_move_watch::{
+        self as move_watch, AfterLeg, Leg, LegEnd, LimitLeg, Step, Then, ThermalDownFallback,
+    },
     gp100_rtos_point::{self as point, Action, Limits, SubStep},
     gp100_plan_default::{self as plan_default, Choice, Settings},
     gp100_pmgr::Pmgr,
@@ -569,19 +571,24 @@ pub(crate) mod note {
     /// 0 arrived, 1 not arrived, 2 rails, 3 not sent; 4 an error or a guard trip during the
     /// move; 5 a limit move taken as arrived, held low, after `RUNG_HELD_LOW`), the ms the move
     /// took (under the node lock), the rung the card is at. Not arrived or rails on a move
-    /// up, not arrived on a non-emergency move down: `LIMIT_BACK` follows. Rails on a move
-    /// down, or not arrived on an emergency move down (descends from `from` without
-    /// `LIMIT_BACK`): `HOLD_END` (reason 4) follows, the plan walked down to rung 0 and
-    /// stopped holding. Not sent: for a non-emergency move, the card stays at the rung it held
-    /// and the same rung is not tried again until the limit changes or `LIMIT_EXPIRED` (600 s).
+    /// up, not arrived on a non-emergency move down: `LIMIT_BACK` follows, except on a
+    /// non-emergency move down with outcome 1 while `from > thermal_ceiling` (SD-94), where
+    /// `thermal_down_fallback` steps straight to `floor` (`LIMIT_MOVE`/`LIMIT_DONE`) or fails
+    /// closed into `HOLD_END` (reason 4). Rails on a move down, or not arrived on an emergency
+    /// move down (descends from `from` without `LIMIT_BACK`): `HOLD_END` (reason 4) follows,
+    /// the plan walked down to rung 0 and stopped holding. Not sent: for a non-emergency move,
+    /// the card stays at the rung it held and the same rung is not tried again until the limit
+    /// changes or `LIMIT_EXPIRED` (600 s).
     pub const LIMIT_DONE: u32 = 0x4c47_03d7;
     /// The limit asks for a move that is not made now, 3 values, noted once per reason and
     /// rung: the reason (1 controllers on, 2 the transport not ready or failed, 3 no request
     /// buffer), the rung held, the rung the limit allows.
     pub const LIMIT_SKIPPED: u32 = 0x4c47_03d8;
     /// After a non-emergency limit move that was sent and did not arrive (`LIMIT_DONE` outcome
-    /// 1 on a move up or non-emergency move down, or 2 on a move up; failed sent emergency
-    /// downward moves release directly instead), the checked move back to the rung held before
+    /// 1 on a move up or non-emergency move down with `from <= thermal_ceiling`, or 2 on a move
+    /// up; failed sent emergency downward moves and missed non-emergency downward moves with
+    /// `from > thermal_ceiling` under SD-94 step to `floor` or release directly instead), the
+    /// checked move back to the rung held before
     /// (clocks first after a move up, voltage first after a move down), 4 values: the rung
     /// that failed, the outcome of the move back (as `LIMIT_DONE`), the ms since the failed
     /// move started, the rung the card is at. Outcome 0: that rung is held, and the failed rung
@@ -664,16 +671,22 @@ pub(crate) mod note {
     /// (kHz), the GPU temperature (°C as in `MOVE_MISSED`; u32::MAX: no reading), the change's
     /// number in the hold.
     pub const SAMPLE_EDGE: u32 = 0x4c47_045c;
-    /// The host's thermal ceiling (`gp100_thermal`, `Rtos::thermal_tick`, once a second from
-    /// the park loop while the plan holds), at every change, 5 values: the kind (1 engaged:
-    /// `TRIP_READINGS` = 3 readings in a row at or above the threshold; 2 released: every
-    /// reading `RELEASE_BELOW_C` = 5 C or more under it for `RELEASE_MS` = 30 s; 3 a reading
-    /// that is not a temperature, once per run of them, engages the ceiling at the floor rung
-    /// until valid cool readings return for `RELEASE_MS`), the GPU temperature (°C; u32::MAX
-    /// for 3), the threshold (°C: 82, or `gp100_thermal_c` 50..82), the rung held, the rung
-    /// limit moves now go to at most (the floor rung for 1 and 3; u32::MAX: no thermal
-    /// ceiling). For 1 and 3 the move down follows at the next hold tick that gets the node
-    /// lock (`LIMIT_MOVE`, `LIMIT_DONE`), for 2 the move back up.
+    /// The host's 2-tier thermal ceiling (`gp100_thermal`, `Rtos::thermal_tick`, once a second
+    /// from the park loop while the plan holds), at every change, 5 values: the kind (1 hard
+    /// engaged: `TRIP_READINGS` = 3 readings in a row at or above the hard threshold; 2 hard
+    /// released: every reading `RELEASE_BELOW_C` = 5 C or more under the hard threshold for
+    /// `RELEASE_MS` = 30 s; 3 a reading that is not a temperature, once per run of them, engages
+    /// the hard ceiling at the floor rung until valid cool readings return for `RELEASE_MS`;
+    /// 4 soft engaged: `TRIP_READINGS` = 3 readings in a row at or above `threshold -
+    /// SOFT_BELOW_C` on a plan above `plan.top`, lowering the ceiling to `soft_rung =
+    /// plan.top.max(floor)` with `emergency = false`; 5 soft released: every reading
+    /// `SOFT_RELEASE_BELOW_C` = 5 C or more under the soft threshold for `RELEASE_MS` = 30 s),
+    /// the GPU temperature (°C; u32::MAX for 3), the threshold (°C: hard threshold for 1..3,
+    /// soft threshold for 4..5), the rung held, the rung limit moves now go to at most (the
+    /// floor rung for 1 and 3; `soft_rung` for 4 and for 2 when the soft ceiling remains armed
+    /// for staged hard-to-soft recovery; u32::MAX: none). For 1, 3 and 4 the move down follows
+    /// at the next hold tick that gets the node lock (`LIMIT_MOVE`, `LIMIT_DONE`), for 2 and 5
+    /// the move back up.
     pub const THERMAL: u32 = 0x4c47_045d;
     /// The plan's move up to stage 1 taken as held although its clock stayed at the clock of
     /// the rung below (`gp100_held_low::Stage`: that rung is the stage's twin, every request
@@ -1337,6 +1350,9 @@ pub(crate) struct Rtos {
     /// The host's thermal ceiling (`gp100_thermal::Ceiling`, threshold from
     /// `gp100_thermal_c`), fed once a second by `thermal_tick`, applied by `follow_limit`.
     thermal: gp100_thermal::Ceiling,
+    /// Non-emergency soft thermal tier (`gp100_thermal::SoftCeiling`, `SOFT_BELOW_C` under
+    /// `gp100_thermal_c`), applied to `lowered` (never `safety_ceiling`) when above `plan.top`.
+    soft_thermal: gp100_thermal::SoftCeiling,
     /// `gp100_util`: on (plan held, perfmon #15 not sent: its task would reset the counters),
     /// and the idle counter reader (`gp100_util::Reader`).
     util_on: bool,
@@ -1459,12 +1475,16 @@ impl RtosStorage {
         );
         // `gp100_pmu_pwm_cap` (0: the table), never above duty 112 (1.0 V).
         let cap = gp100_guard::pwm_cap(unsafe { nv_rs_gp100_pmu_pwm_cap() }, table);
+        // SAFETY: `nv_rs_rom_buffer_alloc` returns a zeroed buffer of `size_of::<Rtos>()` bytes
+        // (or null, checked immediately below).
         let storage = unsafe { nv_rs_rom_buffer_alloc(core::mem::size_of::<Rtos>()) };
         let storage = core::ptr::NonNull::new(storage.cast::<Rtos>()).ok_or(-12)?;
         let mode = settings.rtos;
         // Mode 4: the image copy `prepare` kept for this device (owned by the storage now).
         let (copy, copy_bytes) = replay_slots::take(pci);
         // Field by field into the zeroed allocation (no value of the struct's size is moved).
+        // SAFETY: `storage` is uniquely owned, zeroed, and sized for `Rtos`; initializing each
+        // field via `&raw mut` avoids reading or moving an uninitialized `Rtos`.
         unsafe {
             let rtos = storage.as_ptr();
             (&raw mut (*rtos).pci).write(pci);
@@ -1527,6 +1547,8 @@ impl RtosStorage {
             (&raw mut (*rtos).cap_on).write(plan.is_some() && nv_rs_gp100_pwr_cap() != 0);
             (&raw mut (*rtos).governor).write(gp100_power_cap::Governor::NEW);
             (&raw mut (*rtos).thermal).write(gp100_thermal::Ceiling::new(nv_rs_gp100_thermal_c()));
+            (&raw mut (*rtos).soft_thermal)
+                .write(gp100_thermal::SoftCeiling::new(nv_rs_gp100_thermal_c()));
             let perfmon = gp100_replay::steps(settings.step)
                 .is_none_or(|steps| steps.extra & gp100_replay::EXTRA_PERFMON != 0);
             (&raw mut (*rtos).util_on).write(plan.is_some() && !perfmon && nv_rs_gp100_util() != 0);
@@ -4562,49 +4584,129 @@ impl Rtos {
         }
     }
 
-    /// The thermal ceiling (`gp100_thermal::Ceiling`): one reading of the GPU temperature
-    /// sensor, once a second from the park loop while the plan holds. Read only, without the
-    /// node lock or the register lock (as `publish_temperature_only`), so a busy ioctl stream
-    /// cannot starve it; only the move it asks for waits for the next hold tick
-    /// (`follow_limit`). Every change is noted (`THERMAL`) with a kernel line.
+    /// The 2-tier thermal ceiling (`gp100_thermal::Ceiling` and `SoftCeiling`, stock divergence
+    /// SD-94): one reading of the GPU temperature sensor, once a second from the park loop while
+    /// the plan holds. Read only, without the node lock or the register lock (as
+    /// `publish_temperature_only`), so a busy ioctl stream cannot starve it; only the move it asks
+    /// for waits for the next hold tick (`follow_limit`). Every change is noted (`THERMAL`) with
+    /// a kernel line.
     #[inline(never)]
     pub(crate) fn thermal_tick(&mut self) {
         let Some(plan) = self.plan else {
             return;
         };
-        if !self.holding || self.rung == NO_RUNG {
+        if !self.holding || self.rung == NO_RUNG || self.plan_rung == NO_RUNG {
             return;
         }
         let mut raw = 0u32;
+        // SAFETY: `self.pci` is the live device handle owned by this `Rtos` instance;
+        // `nv_rs_pci_read32` performs a single read-only BAR0 read into the valid local `raw`.
         let read =
             unsafe { nv_rs_pci_read32(self.pci, u64::from(gp100_thermal::SENSOR), &mut raw) };
         let celsius = (read == 0)
             .then_some(raw)
             .and_then(nv_rs_core::gpu::hwmon_telemetry::sensor_celsius);
-        let decision = self.thermal.reading(celsius, now_ms());
         let floor = gp100_app_clock::floor_rung(plan.rungs);
-        let threshold = self.thermal.threshold();
-        let (kind, shown, ceiling, line) = match decision {
-            gp100_thermal::Decision::None => return,
+        let soft_rung = soft_rung(&plan, floor);
+        let has_soft = (self.plan_rung as usize) > soft_rung;
+        let now = now_ms();
+        let decision = self.thermal.reading(celsius, now);
+        // stock divergence SD-94: evaluate soft ceiling after hard ceiling so `hard_engaged`
+        // reflects the current tick and arms staged Hard -> Soft recovery.
+        let soft_decision = if has_soft {
+            self.soft_thermal
+                .reading(celsius, self.thermal.engaged(), now)
+        } else {
+            gp100_thermal::SoftDecision::None
+        };
+        match decision {
+            gp100_thermal::Decision::None => {}
             gp100_thermal::Decision::Engaged { celsius } => {
+                let threshold = self.thermal.threshold();
                 let mhz = plan_rung_mhz(&plan, floor);
-                (1, celsius, floor as u32, Some((9, celsius, mhz)))
+                self.emit_thermal_event(
+                    1,
+                    celsius,
+                    threshold,
+                    floor as u32,
+                    9,
+                    celsius,
+                    threshold,
+                    mhz,
+                );
             }
             gp100_thermal::Decision::Released { celsius, ms, .. } => {
+                let threshold = self.thermal.threshold();
                 let seconds = (ms / 1000).min(u64::from(u32::MAX)) as u32;
-                (2, celsius, u32::MAX, Some((10, celsius, seconds)))
+                let (ceiling, log_event) = if has_soft && self.soft_thermal.engaged() {
+                    (soft_rung as u32, 16)
+                } else {
+                    (u32::MAX, 10)
+                };
+                self.emit_thermal_event(
+                    2, celsius, threshold, ceiling, log_event, celsius, threshold, seconds,
+                );
             }
             gp100_thermal::Decision::Lost => {
+                let threshold = self.thermal.threshold();
                 let mhz = plan_rung_mhz(&plan, floor);
-                (3, u32::MAX, floor as u32, Some((12, 0, mhz)))
+                self.emit_thermal_event(
+                    3,
+                    u32::MAX,
+                    threshold,
+                    floor as u32,
+                    12,
+                    0,
+                    threshold,
+                    mhz,
+                );
             }
-        };
+        }
+        match soft_decision {
+            gp100_thermal::SoftDecision::None => {}
+            gp100_thermal::SoftDecision::Engaged { celsius } => {
+                let threshold = self.soft_thermal.threshold();
+                let mhz = plan_rung_mhz(&plan, soft_rung);
+                self.emit_thermal_event(
+                    4,
+                    celsius,
+                    threshold,
+                    soft_rung as u32,
+                    14,
+                    celsius,
+                    threshold,
+                    mhz,
+                );
+            }
+            gp100_thermal::SoftDecision::Released { celsius, ms, .. } => {
+                let threshold = self.soft_thermal.threshold();
+                let seconds = (ms / 1000).min(u64::from(u32::MAX)) as u32;
+                self.emit_thermal_event(
+                    5, celsius, threshold, u32::MAX, 15, celsius, threshold, seconds,
+                );
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
+    fn emit_thermal_event(
+        &self,
+        kind: u32,
+        shown: u32,
+        threshold: u32,
+        ceiling: u32,
+        log_event: u32,
+        a: u32,
+        b: u32,
+        c: u32,
+    ) {
         for value in [kind, shown, threshold, self.rung, ceiling] {
             note(self.pci, note::THERMAL, value);
         }
-        if let Some((event, a, c)) = line {
-            unsafe { nv_rs_gp100_limit_log(self.pci, event, a, threshold, c) };
-        }
+        // SAFETY: `self.pci` is the live device handle owned by this `Rtos` instance;
+        // `nv_rs_gp100_limit_log` checks for null and formats integer arguments only.
+        unsafe { nv_rs_gp100_limit_log(self.pci, log_event, a, b, c) };
     }
 
     /// `gp100_util`: utilization.gpu from the PMU idle counters, once a second while the plan
@@ -4688,10 +4790,13 @@ impl Rtos {
     ///   otherwise the failure path, `release`, from where the card is
     ///   (`rung_after_failed_back`);
     /// - a non-emergency move down whose clock did not arrive (clocks first: its voltage was
-    ///   not sent yet): one checked move back to the rung held before (voltage first, the
-    ///   voltage still there), held when it arrives, the failed rung blocked until the limit
-    ///   changes, nothing lowered (`failed_down`; a failed idle drop also ends idle clocks for
-    ///   this hold); a failed way back takes the failure path, `release`;
+    ///   not sent yet): when `from > thermal_ceiling` (SD-94), `thermal_down_fallback` steps
+    ///   straight to `floor` (or fails closed into `release` if already trying `floor` or if
+    ///   the floor step is refused unsent) instead of climbing back up hot; otherwise one
+    ///   checked move back to the rung held before (voltage first, the voltage still there),
+    ///   held when it arrives, the failed rung blocked until the limit changes, nothing lowered
+    ///   (`failed_down`; a failed idle drop also ends idle clocks for this hold); a failed way
+    ///   back takes the failure path, `release`;
     /// - an emergency move down whose clock did not arrive (voltage unsent; descends from
     ///   `from`) or any move down whose rails did not read back (its voltage request was sent;
     ///   descends from `to`): the failure path, `release` (walk down to rung 0 in one move,
@@ -4724,12 +4829,21 @@ impl Rtos {
         // The lower of the application clock limit and, while idle, rung 0's clock.
         let idle = self.idle_watch.idle() && !stopped;
         let target = gp100_idle::target_limit(self.clock_limit, idle, plan.rungs[0].clocks[0]);
-        // The power cap governor's ceiling too (`gp100_pwr_cap`), never above the others, and
-        // the thermal ceiling (`gp100_thermal`: the floor rung while hot or sensor reading lost).
+        // The power cap governor's ceiling too (`gp100_pwr_cap`), never above the others, the
+        // non-emergency soft thermal ceiling (`soft_thermal`: `plan.top.max(floor)`, stock
+        // divergence SD-94), and the hard thermal ceiling (`thermal`: floor rung while hot or
+        // sensor reading lost). `effective_ceilings` applies `soft_thermal` only once
+        // `from <= safety_ceiling` so soft step-downs always run with `emergency = false`.
         let floor = gp100_app_clock::floor_rung(plan.rungs);
-        let lowered = self.governor.apply(self.up_failures.ceiling(ceiling));
-        let lowered = self.thermal.apply(lowered, floor);
-        let safety_ceiling = self.thermal.apply(self.governor.apply(ceiling), floor);
+        let (lowered, safety_ceiling) = gp100_thermal::effective_ceilings(
+            self.governor.apply(ceiling),
+            self.governor.apply(self.up_failures.ceiling(ceiling)),
+            from,
+            floor,
+            soft_rung(&plan, floor),
+            &self.soft_thermal,
+            &self.thermal,
+        );
         // Not below the floor rung (`LIMIT_FLOOR_KHZ`), except for the idle drop.
         let to = gp100_app_clock::target_rung(plan.rungs, lowered, target, idle);
         let emergency = gp100_app_clock::is_safety_reduction(from, to, safety_ceiling);
@@ -4864,9 +4978,12 @@ impl Rtos {
     }
 
     /// The end of a leg (`gp100_move_watch::after_leg`): the rung, the blocked rung, the
-    /// ceiling or `failed_down`, `LIMIT_DONE` or `LIMIT_BACK`, then the way back (`leg_begin`)
-    /// when it follows. Frees the request buffer unless the way back keeps it. True when the
-    /// failure path (`release`) is to follow.
+    /// ceiling or `failed_down`, `LIMIT_DONE` or `LIMIT_BACK`, then the SD-94
+    /// `thermal_down_fallback` (when `from > thermal_ceiling`: step straight to `floor`,
+    /// releasing if that step is refused unsent while `self.rung == from`, or fail closed into
+    /// `release`) or the way back (`leg_begin`) when it follows. Frees the request buffer
+    /// unless the way back or fallback leg keeps it. True when the failure path (`release`) is
+    /// to follow.
     #[allow(clippy::too_many_arguments)]
     #[inline(never)]
     fn leg_ended(
@@ -4917,7 +5034,7 @@ impl Rtos {
             Then::Hold | Then::HeldLow => {
                 if leg.leg == Leg::Limit && leg.emergency && to < from && self.rung as usize <= to {
                     self.emergency.clear();
-                    if self.limit_blocked.is_some_and(|b| b.rung == to) {
+                    if self.limit_blocked.is_some_and(|b| b.rung >= to) {
                         self.limit_blocked = None;
                     }
                 }
@@ -4926,6 +5043,23 @@ impl Rtos {
                 emergency_escalate = true;
             }
             Then::Back | Then::Release | Then::Tripped => {}
+        }
+        // stock divergence SD-94: do not climb back up hot via `Then::Back` when a non-emergency
+        // downward move misses its clock while `leg.from > thermal_ceiling` (idle drops at or
+        // below `thermal_ceiling` keep `Then::Back` + `IDLE_OFF`).
+        let floor = gp100_app_clock::floor_rung(plan.rungs);
+        let thermal_ceiling = self.thermal.apply(
+            self.soft_thermal.apply(usize::MAX, soft_rung(plan, floor)),
+            floor,
+        );
+        let thermal_fallback =
+            move_watch::thermal_down_fallback(leg, end, then, thermal_ceiling, floor);
+        if !matches!(thermal_fallback, ThermalDownFallback::None) {
+            // On `ClockFirst` `Outcome::NotArrived`, voltage was never sent so regulators remain
+            // at `from`; restore `self.rung` before `LIMIT_DONE` and before stepping to `floor`
+            // or failing closed into `release()` -> `descend(from -> 0)`.
+            self.rung = from as u32;
+            self.rung_verified = false;
         }
         let code_note = match leg.leg {
             Leg::Limit => note::LIMIT_DONE,
@@ -4952,10 +5086,51 @@ impl Rtos {
             unsafe { nv_rs_rom_buffer_free(raw.cast()) };
             return true;
         }
+        match thermal_fallback {
+            ThermalDownFallback::StepToFloor(floor_leg) => {
+                if let Some(from_point) = plan.point(from) {
+                    let floor_khz = plan.rungs.get(floor).map_or(0, |r| r.clocks[0]);
+                    let shown = floor_leg.limit.unwrap_or(u32::MAX);
+                    for value in [
+                        shown,
+                        from as u32,
+                        floor as u32,
+                        floor_leg.ceiling as u32,
+                        floor_khz,
+                    ] {
+                        note(self.pci, note::LIMIT_MOVE, value);
+                    }
+                    let floor_started_ns = LinuxClock.monotonic_ns();
+                    let failed = self.leg_begin(
+                        aperture,
+                        plan,
+                        floor_leg,
+                        &from_point,
+                        floor_started_ns,
+                        raw,
+                    );
+                    return failed
+                        || (!self.watching() && !self.tripped() && self.rung as usize == from);
+                }
+                // SAFETY: `raw` was exclusively allocated by `nv_rs_rom_buffer_alloc` and not
+                // transferred to `self.watch_buffer` or a fallback leg.
+                unsafe { nv_rs_rom_buffer_free(raw.cast()) };
+                return true;
+            }
+            ThermalDownFallback::FailClosed => {
+                // SAFETY: `raw` was exclusively allocated by `nv_rs_rom_buffer_alloc` and not
+                // transferred to `self.watch_buffer` or a fallback leg.
+                unsafe { nv_rs_rom_buffer_free(raw.cast()) };
+                return true;
+            }
+            ThermalDownFallback::None => {}
+        }
         if let (Then::Back, Some(point)) = (then, point) {
             // Sent: the card is taken as at `to` until the way back arrives.
             return self.leg_begin(aperture, plan, leg.back(), &point, started_ns, raw);
         }
+        // SAFETY: `raw` was exclusively allocated by `nv_rs_rom_buffer_alloc` and neither
+        // transferred to `self.watch_buffer` nor handed to `leg.back()` or a fallback leg.
         unsafe { nv_rs_rom_buffer_free(raw.cast()) };
         then == Then::Release
     }
@@ -5892,6 +6067,11 @@ fn plan_rung_mhz(plan: &Plan, rung: usize) -> u32 {
     plan.rungs
         .get(rung)
         .map_or(0, |rung| gp100_app_clock::shown_khz(rung.clocks[0]) / 1000)
+}
+
+/// Rung ceiling for the non-emergency soft thermal tier (stock divergence SD-94).
+fn soft_rung(plan: &Plan, floor: usize) -> usize {
+    plan.top.max(floor)
 }
 
 /// The monotonic clock in ms (`gp100_move_watch::Watch`).
