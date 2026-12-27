@@ -673,6 +673,9 @@ const FB_MMU_CTRL: u32 = 0x100c80;
 const FB_MMU_BUFFER_SIZE: u32 = 0x100cc4;
 const FB_MMU_WRITE: u32 = 0x100cc8;
 const FB_MMU_READ: u32 = 0x100ccc;
+/// Offset from each hub MMU debug buffer register (`0x100c80..0x100ccc`) to its GP100 copy at
+/// `0x1fac80`, `0x1facc4`, `0x1facc8`, and `0x1faccc` (`#2935`).
+const FB_MMU_COPY_OFFSET: u32 = 0x0f_a000;
 
 const PCI_COMMAND: u32 = 0x88004;
 const PCI_BUS_MASTER: u32 = 0x4;
@@ -1326,6 +1329,7 @@ struct ScratchChannel {
     previous_bar1: u32,
     previous_userd_bar: u32,
     previous_mmu: [u32; 4],
+    previous_mmu_copies: Option<[u32; 4]>,
 }
 
 impl ScratchChannel {
@@ -1385,11 +1389,21 @@ impl ScratchChannel {
             return Err(-16);
         }
         let previous_mmu = [
-            guard.read(FB_MMU_CTRL)?,
-            guard.read(FB_MMU_BUFFER_SIZE)?,
-            guard.read(FB_MMU_WRITE)?,
-            guard.read(FB_MMU_READ)?,
+            read_pri_status(guard, FB_MMU_CTRL)?,
+            read_pri_status(guard, FB_MMU_BUFFER_SIZE)?,
+            read_pri_status(guard, FB_MMU_WRITE)?,
+            read_pri_status(guard, FB_MMU_READ)?,
         ];
+        let previous_mmu_copies = if layout == ScratchLayout::Gp100 {
+            Some([
+                read_pri_status(guard, FB_MMU_CTRL + FB_MMU_COPY_OFFSET)?,
+                read_pri_status(guard, FB_MMU_BUFFER_SIZE + FB_MMU_COPY_OFFSET)?,
+                read_pri_status(guard, FB_MMU_WRITE + FB_MMU_COPY_OFFSET)?,
+                read_pri_status(guard, FB_MMU_READ + FB_MMU_COPY_OFFSET)?,
+            ])
+        } else {
+            None
+        };
         unsafe {
             nv_rs_bringup_note(guard.pci_token(), 0x4c47_0064, previous_runlist_block);
             nv_rs_bringup_note(guard.pci_token(), 0x4c47_0065, guard.read(0x204)?);
@@ -1420,6 +1434,7 @@ impl ScratchChannel {
             previous_bar1,
             previous_userd_bar,
             previous_mmu,
+            previous_mmu_copies,
         })
     }
 
@@ -1541,7 +1556,8 @@ impl ScratchChannel {
     /// buffer before GR copies their addresses. The two 128 KiB buffers and
     /// per-instance big-page policy are the working Nouveau defaults for
     /// this firmware. Do not direct GPU transactions to the prior owner's
-    /// buffers.
+    /// buffers. On GP100 (`#2935`), mirror the programmed words to the 2nd
+    /// debug buffer set (`0x1fac80..0x1faccc`).
     #[inline(never)]
     fn configure_mmu(&self, guard: &mut LockedGpuRegisters) -> Result<(), i32> {
         let (write, read) = self.mmu_buffers();
@@ -1550,12 +1566,26 @@ impl ScratchChannel {
         guard.write(FB_MMU_READ, (read >> 8) as u32)?;
         let size = ((MMU_BUFFER_BYTES >> 16) as u32) << 17;
         masked_write(guard, FB_MMU_BUFFER_SIZE, 0x60000, size)?;
-        if guard.read(FB_MMU_CTRL)? & 0x1800 != 0x1800
-            || guard.read(FB_MMU_WRITE)? != (write >> 8) as u32
-            || guard.read(FB_MMU_READ)? != (read >> 8) as u32
-            || guard.read(FB_MMU_BUFFER_SIZE)? & 0x60000 != size
+        if read_pri_status(guard, FB_MMU_CTRL)? & 0x1800 != 0x1800
+            || read_pri_status(guard, FB_MMU_WRITE)? != (write >> 8) as u32
+            || read_pri_status(guard, FB_MMU_READ)? != (read >> 8) as u32
+            || read_pri_status(guard, FB_MMU_BUFFER_SIZE)? & 0x60000 != size
         {
             return Err(-5);
+        }
+        if self.previous_mmu_copies.is_some() {
+            let words = [
+                read_pri_status(guard, FB_MMU_CTRL)?,
+                read_pri_status(guard, FB_MMU_BUFFER_SIZE)?,
+                read_pri_status(guard, FB_MMU_WRITE)?,
+                read_pri_status(guard, FB_MMU_READ)?,
+            ];
+            write_mmu_copies_with(
+                guard,
+                read_pri_status,
+                |guard, reg, value| guard.write(reg, value),
+                words,
+            )?;
         }
         unsafe { nv_rs_bringup_note(guard.pci_token(), 0x4c47_00b4, size) };
         invalidate_context_table(guard, self.instance + PAGE, false)
@@ -1568,14 +1598,32 @@ impl ScratchChannel {
         let read_back = guard.write(FB_MMU_READ, read);
         let size_back = masked_write(guard, FB_MMU_BUFFER_SIZE, 0x60000, size);
         let control_back = masked_write(guard, FB_MMU_CTRL, 0x1800, control);
-        write_back.and(read_back).and(size_back).and(control_back)?;
-        if guard.read(FB_MMU_CTRL)? & 0x1800 != control & 0x1800
-            || guard.read(FB_MMU_WRITE)? != write
-            || guard.read(FB_MMU_READ)? != read
-            || guard.read(FB_MMU_BUFFER_SIZE)? & 0x60000 != size & 0x60000
-        {
-            return Err(-5);
-        }
+        let primary = write_back
+            .and(read_back)
+            .and(size_back)
+            .and(control_back)
+            .and_then(|()| {
+                if read_pri_status(guard, FB_MMU_CTRL)? & 0x1800 != control & 0x1800
+                    || read_pri_status(guard, FB_MMU_WRITE)? != write
+                    || read_pri_status(guard, FB_MMU_READ)? != read
+                    || read_pri_status(guard, FB_MMU_BUFFER_SIZE)? & 0x60000 != size & 0x60000
+                {
+                    Err(-5)
+                } else {
+                    Ok(())
+                }
+            });
+        let copies = if let Some(words) = self.previous_mmu_copies {
+            write_mmu_copies_with(
+                guard,
+                read_pri_status,
+                |guard, reg, value| guard.write(reg, value),
+                words,
+            )
+        } else {
+            Ok(())
+        };
+        primary.and(copies)?;
         unsafe { nv_rs_bringup_note(guard.pci_token(), 0x4c47_00b5, 1) };
         Ok(())
     }
@@ -3123,6 +3171,28 @@ pub(crate) struct Gp107RuntimeResources {
 }
 
 impl Gp107RuntimeResources {
+    #[cfg(test)]
+    pub(crate) fn test_gp100() -> Self {
+        Self {
+            vram_limit: 0x3_f000_0000,
+            template: 0x20_0000,
+            template_bytes: 0x18_0000,
+            globals: 0x40_0000,
+            graphics_runlist: 0,
+            floorsweeping: nv_rs_core::rmapi::gpu::GrFloorsweeping {
+                gpc_mask: 0,
+                tpc_masks: [0; 8],
+            },
+            pes_masks: nv_rs_core::gpu::pascal_sm_order::PesMasks {
+                gpcs: 0,
+                ppc_nr: 0,
+                masks: [[0; nv_rs_core::gpu::pascal_sm_order::MAX_PES_PER_GPC];
+                    nv_rs_core::gpu::pascal_sm_order::MAX_GPCS],
+            },
+            layout: ScratchLayout::Gp100,
+        }
+    }
+
     pub(crate) fn global_mappings(&self) -> [(u64, u64, u64); 3] {
         let va = GRAPHICS_VA + self.layout.golden_offset() as u64;
         let bundle = u64::from(BUNDLE_BYTES);
@@ -3337,4 +3407,84 @@ fn restore_acr_transaction(
         unsafe { nv_rs_bringup_note(pci, 0x4c47_006b, 1) };
     }
     Ok(())
+}
+
+/// Write GP100's 2nd MMU debug buffer set (`0x1fac80..0x1faccc`). `0x1fac80` does not keep
+/// every bit (it reads back as `1` on a running card), so only size, write, and read are verified.
+fn write_mmu_copies_with<T>(
+    ctx: &mut T,
+    mut read: impl FnMut(&mut T, u32) -> Result<u32, i32>,
+    mut write: impl FnMut(&mut T, u32, u32) -> Result<(), i32>,
+    words: [u32; 4],
+) -> Result<(), i32> {
+    const REGS: [u32; 4] = [
+        FB_MMU_CTRL + FB_MMU_COPY_OFFSET,
+        FB_MMU_BUFFER_SIZE + FB_MMU_COPY_OFFSET,
+        FB_MMU_WRITE + FB_MMU_COPY_OFFSET,
+        FB_MMU_READ + FB_MMU_COPY_OFFSET,
+    ];
+    for (register, word) in REGS.into_iter().zip(words) {
+        write(ctx, register, word)?;
+    }
+    let [_, size, write_ptr, read_ptr] = words;
+    if read(ctx, REGS[1])? & 0x6_0000 != size & 0x6_0000
+        || read(ctx, REGS[2])? != write_ptr
+        || read(ctx, REGS[3])? != read_ptr
+    {
+        return Err(-5);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod mmu_copy_tests {
+    extern crate std;
+    use super::*;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn gp100_mmu_copies_ignore_0x1fac80_readback_and_reject_pri_errors() {
+        const CTRL_COPY: u32 = FB_MMU_CTRL + FB_MMU_COPY_OFFSET;
+        const SIZE_COPY: u32 = FB_MMU_BUFFER_SIZE + FB_MMU_COPY_OFFSET;
+        const WRITE_COPY: u32 = FB_MMU_WRITE + FB_MMU_COPY_OFFSET;
+        const READ_COPY: u32 = FB_MMU_READ + FB_MMU_COPY_OFFSET;
+        let words = [0x0100_9863, 0x0004_0011, 0x03fe_0600, 0x03fe_0800];
+        let mut regs = BTreeMap::new();
+        let run = |regs: &mut BTreeMap<u32, u32>, stuck: Option<u32>| {
+            write_mmu_copies_with(
+                regs,
+                |regs, reg| {
+                    let v = regs.get(&reg).copied().unwrap_or(0);
+                    if v == u32::MAX || v & 0xfff0_0000 == 0xbad0_0000 {
+                        Err(-5)
+                    } else {
+                        Ok(v)
+                    }
+                },
+                |regs, reg, val| {
+                    if stuck != Some(reg) {
+                        let kept = if reg == CTRL_COPY { 1 } else { u32::MAX };
+                        regs.insert(reg, val & kept);
+                    }
+                    Ok(())
+                },
+                words,
+            )
+        };
+        assert_eq!(run(&mut regs, None), Ok(()));
+        assert_eq!(regs[&CTRL_COPY], 1);
+        assert_eq!(regs[&SIZE_COPY], words[1]);
+        assert_eq!(regs[&WRITE_COPY], words[2]);
+        assert_eq!(regs[&READ_COPY], words[3]);
+        // Stuck 0x1fac80 is accepted; stuck size/write/read fails.
+        regs.clear();
+        assert_eq!(run(&mut regs, Some(CTRL_COPY)), Ok(()));
+        for reg in [SIZE_COPY, WRITE_COPY, READ_COPY] {
+            regs.clear();
+            assert_eq!(run(&mut regs, Some(reg)), Err(-5), "{reg:#x}");
+        }
+        // A PRI error word whose compared bits happen to match still fails.
+        regs.insert(SIZE_COPY, 0xbadf_0000 | (words[1] & 0x6_0000));
+        assert_eq!(run(&mut regs, Some(SIZE_COPY)), Err(-5));
+    }
 }

@@ -128,11 +128,21 @@ struct MockTree {
     hold: TreeHold,
     /// `[start, end)` of each mapping.
     mapped: Vec<(u64, u64)>,
-    /// External memory pins deferred until confirmed tree destruction.
+    /// External memory pins deferred until confirmed tree destruction, and the most the list may
+    /// hold by the reservations so far.
     deferred_pins: Vec<u32>,
+    pin_room: usize,
+    /// Retained channels a kept tree took over (same rules).
+    kept_channels: Vec<u64>,
+    channel_room: usize,
 }
 
 impl MockTree {
+    /// `keep_gpu_va_space` takes the name of the tree away: nothing is handed over after it.
+    fn checked_for_deferral(&mut self) -> &mut Self {
+        assert_ne!(self.hold, TreeHold::Kept, "deferral to a kept page tree");
+        self
+    }
     fn subtract_mapped(&mut self, base: u64, length: u64) {
         let unmap_end = base.saturating_add(length);
         let mut next = Vec::with_capacity(self.mapped.len());
@@ -172,11 +182,15 @@ impl Mock {
     fn taken(&mut self) -> Vec<String> {
         core::mem::take(&mut self.log)
     }
+    /// Destroys the page tree `token`, whatever its hold, and releases what it took over.
     fn complete_deferred_destroy(&mut self, token: u64) {
         if let Some(pos) = self.trees.iter().position(|tree| tree.token == token) {
             let tree = self.trees.remove(pos);
             for pin in tree.deferred_pins {
                 self.unpin_external(pin).unwrap();
+            }
+            for channel in tree.kept_channels {
+                self.release_channel(channel).unwrap();
             }
         }
     }
@@ -254,6 +268,9 @@ impl Backend for Mock {
                     hold: TreeHold::Normal,
                     mapped: Vec::new(),
                     deferred_pins: Vec::new(),
+                    pin_room: 0,
+                    kept_channels: Vec::new(),
+                    channel_room: 0,
                 });
                 Ok(CreatedGpuVaSpace::New(token))
             }
@@ -407,14 +424,35 @@ impl Backend for Mock {
         self.release_replace_calls.push(key);
         Ok(())
     }
+    fn reserve_deferred_external_pins(
+        &mut self,
+        token: u64,
+        count: usize,
+    ) -> Result<NvStatus, Unavailable> {
+        if let Some(("reserve_deferred_external_pins", result)) = self.fail {
+            return Ok(result);
+        }
+        if let Some(tree) = self.tree(token) {
+            tree.pin_room = tree.pin_room.max(tree.deferred_pins.len() + count);
+        }
+        Ok(status::OK)
+    }
     fn defer_external_pin_on_va_space_destroy(
         &mut self,
         token: u64,
         pin: u32,
     ) -> Result<(), Unavailable> {
-        if let Some(tree) = self.tree(token) {
-            tree.deferred_pins.push(pin);
-        }
+        assert!(self.pins.contains(&pin), "deferral of a dropped pin");
+        let tree = self
+            .tree(token)
+            .expect("deferral to a live GPU VA space")
+            .checked_for_deferral();
+        assert!(!tree.deferred_pins.contains(&pin), "pin deferred twice");
+        assert!(
+            tree.deferred_pins.len() < tree.pin_room,
+            "deferral without reserved room"
+        );
+        tree.deferred_pins.push(pin);
         Ok(())
     }
     fn unmap_external(
@@ -633,6 +671,35 @@ impl Backend for Mock {
     }
     fn release_channel(&mut self, channel: u64) -> Result<(), Unavailable> {
         self.log.push(format!("release_channel {channel:x}"));
+        Ok(())
+    }
+    fn reserve_deferred_channels(
+        &mut self,
+        token: u64,
+        count: usize,
+    ) -> Result<NvStatus, Unavailable> {
+        if let Some(("reserve_deferred_channels", result)) = self.fail {
+            return Ok(result);
+        }
+        if let Some(tree) = self.tree(token) {
+            tree.channel_room = tree.channel_room.max(tree.kept_channels.len() + count);
+        }
+        Ok(status::OK)
+    }
+    fn defer_channel_release_on_va_space_destroy(
+        &mut self,
+        token: u64,
+        channel: u64,
+    ) -> Result<(), Unavailable> {
+        let tree = self
+            .tree(token)
+            .expect("deferral to a live GPU VA space")
+            .checked_for_deferral();
+        assert!(
+            tree.kept_channels.len() < tree.channel_room,
+            "deferral without reserved room"
+        );
+        tree.kept_channels.push(channel);
         Ok(())
     }
     fn semaphore_pool_alloc(&mut self, base: u64, length: u64) -> Result<NvStatus, Unavailable> {
@@ -888,6 +955,35 @@ fn map_offset<const R: usize, const C: usize>(
     entries: &[Vec<u8>],
     count: u64,
 ) -> u32 {
+    map_object(
+        file,
+        mock,
+        base,
+        length,
+        offset,
+        SYSTEM_OBJECT,
+        entries,
+        count,
+    )
+}
+
+/// `hMemory` of the maps [`map`] and [`map_offset`] make, and of a second allocation (video
+/// memory; the backend here tells them apart by their pins only).
+const SYSTEM_OBJECT: u32 = 0x5c00_0052;
+const VIDEO_OBJECT: u32 = 0x5c00_0053;
+
+/// Same as [`map_offset`], of the RM memory object `object`.
+#[allow(clippy::too_many_arguments)]
+fn map_object<const R: usize, const C: usize>(
+    file: &mut File<R, C>,
+    mock: &mut Mock,
+    base: u64,
+    length: u64,
+    offset: u64,
+    object: u32,
+    entries: &[Vec<u8>],
+    count: u64,
+) -> u32 {
     let route = ioctl::route_of(ioctl::UVM_MAP_EXTERNAL_ALLOCATION).unwrap();
     let mut block = vec![0u8; route.size];
     put64(&mut block, 0, base);
@@ -899,7 +995,7 @@ fn map_offset<const R: usize, const C: usize>(
     put64(&mut block, 0x2418, count);
     put32(&mut block, 0x2420, 8);
     put32(&mut block, 0x2424, 0xc1d0_0001);
-    put32(&mut block, 0x2428, 0x5c00_0052);
+    put32(&mut block, 0x2428, object);
     assert_eq!(
         file.ioctl(&ENV, mock, route.command, &mut block, MmTarget::NotUvm),
         Ok(0)
@@ -3310,6 +3406,8 @@ fn a_channel_stop_without_any_answer_keeps_the_gpu_va_space() {
         0
     );
     assert_eq!(map(&mut file, &mut mock, 0x2_0000_0000, 0x1000, &one, 1), 0);
+    let pins = mock.pins.clone();
+    assert_eq!(pins.len(), 1);
     assert_eq!(pool(&mut file, &mut mock, 0x20_0000, 0x1000, &[], 0), 0);
     let buffers = vec![
         resource(0, 0x1000, 0x2000, 0x1000),
@@ -3382,7 +3480,15 @@ fn a_channel_stop_without_any_answer_keeps_the_gpu_va_space() {
             "keep_gpu_va_space 101",
         ]
     );
+    // The kept page tree owns the memory reference of the external mapping and the channel:
+    // neither is dropped, and the file has no entry of them left.
+    let tree = mock.tree(0x101).unwrap();
+    assert_eq!(tree.hold, TreeHold::Kept);
+    assert_eq!(tree.deferred_pins, pins);
+    assert_eq!(tree.kept_channels, [0x9060]);
+    assert_eq!(mock.pins, pins);
     let va_space = file.va_space().unwrap();
+    assert!(va_space.external_maps().is_empty());
     assert_eq!(va_space.registered_channels(), 0);
     assert!(va_space
         .ranges()
@@ -3406,6 +3512,9 @@ fn a_channel_stop_without_any_answer_keeps_the_gpu_va_space() {
         mock.taken(),
         ["pool_unmap_user 200000 102", "destroy_gpu_va_space 102"]
     );
+    // The end of the other GPU VA space released nothing of the kept one.
+    assert_eq!(mock.pins, pins);
+    assert_eq!(mock.tree(0x101).unwrap().deferred_pins, pins);
 }
 
 /// The double timeout at the mm shutdown (HMM H2, `uvm_va_space_mm_shutdown`): the channel is not detached. It stays
@@ -3477,6 +3586,28 @@ fn mm_shutdown_keeps_a_channel_whose_stop_was_not_confirmed() {
 #[test]
 fn release_keeps_the_gpu_va_space_of_a_channel_stop_without_any_answer() {
     let (mut file, mut mock) = ready();
+    let one = [attributes(&UUID_A, [1, 0, 0, 0, 0])];
+    for (base, object) in [
+        (0x2_0000_0000, SYSTEM_OBJECT),
+        (0x2_0100_0000, VIDEO_OBJECT),
+    ] {
+        assert_eq!(
+            range(
+                &mut file,
+                &mut mock,
+                ioctl::UVM_CREATE_EXTERNAL_RANGE,
+                base,
+                0x1000
+            ),
+            0
+        );
+        assert_eq!(
+            map_object(&mut file, &mut mock, base, 0x1000, 0, object, &one, 1),
+            0
+        );
+    }
+    let pins = mock.pins.clone();
+    assert_eq!(pins.len(), 2);
     mock.channels = vec![(0x60, Some(5), vec![resource(0, 0x1000, 0x2000, 0x1000)])];
     assert_eq!(
         register_channel(
@@ -3515,6 +3646,77 @@ fn release_keeps_the_gpu_va_space_of_a_channel_stop_without_any_answer() {
     assert!(
         log.iter().any(|line| line == "pool_disown 200000"),
         "{log:?}"
+    );
+    // So does the memory of both external mappings: the tree owns the references.
+    assert_eq!(mock.tree(0x101).unwrap().deferred_pins, pins);
+    assert_eq!(mock.pins, pins);
+}
+
+/// A kept page tree takes the retained channels over, all of them, and releases each once when
+/// it is destroyed at last (the GPU goes or the module unloads), with the memory references.
+#[test]
+fn a_kept_page_tree_releases_its_channels_and_pins_when_it_is_destroyed() {
+    let (mut file, mut mock) = ready();
+    let one = [attributes(&UUID_A, [1, 0, 0, 0, 0])];
+    let base = 0x2_0000_0000;
+    assert_eq!(
+        range(
+            &mut file,
+            &mut mock,
+            ioctl::UVM_CREATE_EXTERNAL_RANGE,
+            base,
+            0x1000
+        ),
+        0
+    );
+    assert_eq!(map(&mut file, &mut mock, base, 0x1000, &one, 1), 0);
+    for channel in [0x60, 0x72] {
+        assert_eq!(
+            register_channel(&mut file, &mut mock, &UUID_A, channel, 0, 0),
+            0
+        );
+    }
+    mock.stop_replies = Some([Err(ETIMEDOUT), Err(ETIMEDOUT)]);
+    mock.taken();
+    file.release(&mut mock).unwrap();
+    let released = |log: Vec<String>| -> Vec<String> {
+        log.into_iter()
+            .filter(|line| line.starts_with("release_channel"))
+            .collect()
+    };
+    assert!(released(mock.taken()).is_empty());
+    let mut kept = mock.tree(0x101).unwrap().kept_channels.clone();
+    kept.sort_unstable();
+    assert_eq!(kept, [0x9060, 0x9072]);
+    assert_eq!(mock.pins.len(), 1);
+
+    mock.complete_deferred_destroy(0x101);
+    let mut log = released(mock.taken());
+    log.sort_unstable();
+    assert_eq!(log, ["release_channel 9060", "release_channel 9072"]);
+    assert!(mock.pins.is_empty());
+    assert!(mock.trees.is_empty());
+}
+
+/// Room for the channels a kept page tree takes over is made at the registration, which fails
+/// and undoes itself without it: the teardown never allocates.
+#[test]
+fn a_channel_registration_without_room_for_a_kept_channel_fails() {
+    let (mut file, mut mock) = ready();
+    mock.fail = Some(("reserve_deferred_channels", status::NO_MEMORY));
+    assert_eq!(
+        register_channel(&mut file, &mut mock, &UUID_A, 0x60, 0, 0),
+        status::NO_MEMORY.0
+    );
+    assert_eq!(
+        mock.taken(),
+        ["retain_channel 101 60", "release_channel 9060"]
+    );
+    assert_eq!(file.va_space().unwrap().registered_channels(), 0);
+    mock.fail = None;
+    assert_eq!(
+        register_channel(&mut file, &mut mock, &UUID_A, 0x60, 0, 0),
+        0
     );
 }
 
@@ -6181,6 +6383,7 @@ fn kept_gpu_va_space_retains_its_external_memory_pin() {
     mock.stop_replies = Some([Err(ETIMEDOUT), Err(ETIMEDOUT)]);
     file.release(&mut mock).unwrap();
     assert_eq!(mock.pins, [pin]);
+    assert_eq!(mock.tree(0x101).unwrap().deferred_pins, [pin]);
 }
 
 /// Two mappings of moved memory and one of other memory on GPU A; returns the pins of the first two.
@@ -8004,6 +8207,10 @@ fn failed_map_external_rollback_stops_channels_and_quarantines_va_space() {
         1,
     );
     assert_eq!(st, timeout.0);
+    // The GPU VA space owns the reference of the map that could not be rolled back.
+    assert_eq!(mock.pins.len(), 1);
+    let pins = mock.pins.clone();
+    assert_eq!(mock.tree(0x101).unwrap().deferred_pins, pins);
     let log = mock.taken();
     let stop_idx = log
         .iter()
@@ -8313,6 +8520,46 @@ fn an_unconfirmed_unmap_keeps_the_external_mapping_pinned() {
     assert_eq!(mock.pins.len(), 2);
     assert_eq!(range(&mut file, &mut mock, ioctl::UVM_FREE, base, size), 0);
     assert_eq!(mock.pins.len(), 1);
+}
+
+/// After an unconfirmed invalidate (`PostUnmapUnconfirmed`) the GPU VA space owns the memory
+/// reference: it lives as long as the page tree and goes with it, once. The reservations cover
+/// the references handed over before and those of the live mappings together (the mock checks the
+/// room at every hand-over).
+#[test]
+fn an_unconfirmed_unmap_hands_the_pin_to_the_gpu_va_space() {
+    let (mut file, mut mock) = ready();
+    let default = attributes(&UUID_A, [1, 0, 0, 0, 0]);
+    let one = core::slice::from_ref(&default);
+    let bases = [0x2_0000_0000u64, 0x2_0100_0000, 0x2_0200_0000];
+    for base in bases {
+        assert_eq!(
+            range(
+                &mut file,
+                &mut mock,
+                ioctl::UVM_CREATE_EXTERNAL_RANGE,
+                base,
+                0x1000
+            ),
+            0
+        );
+        assert_eq!(map(&mut file, &mut mock, base, 0x1000, one, 1), 0);
+    }
+    let pins = mock.pins.clone();
+    mock.fail = Some(("unmap_external", NvStatus(0x65)));
+    assert_eq!(
+        range(&mut file, &mut mock, ioctl::UVM_FREE, bases[0], 0x1000),
+        0
+    );
+    assert_eq!(mock.pins, pins);
+    assert_eq!(mock.tree(0x101).unwrap().deferred_pins, pins[..1]);
+    // The teardown: no invalidate is confirmed either, and the tree is retired later.
+    mock.defer_destroy = true;
+    file.release(&mut mock).unwrap();
+    assert_eq!(mock.pins, pins);
+    assert_eq!(mock.tree(0x101).unwrap().deferred_pins, pins);
+    mock.complete_deferred_destroy(0x101);
+    assert!(mock.pins.is_empty());
 }
 
 mod policy_tests {

@@ -2287,6 +2287,10 @@ pub struct Channel {
     /// Teardown could not yet confirm runlist removal because an earlier runlist submission was
     /// still pending; `unbind` and `instance_free` are deferred until recovery completes both.
     pub retire_pending: bool,
+    /// The `client` and `handle` the channel had when it became `retire_pending`
+    /// ([`Table::retire_pending_gpu`]); 0 until then. They go with the slot.
+    pub retire_client: u32,
+    pub retire_handle: u32,
     /// Queued fault-stop recovery Xid for this channel's instance (`None` when idle).
     pub fault_rc_queued: Option<u32>,
 }
@@ -2790,6 +2794,22 @@ impl<A: RmAlloc> Table<A> {
             .flatten()
             .find(|c| !c.retire_pending && c.client == client && c.handle == handle)
             .map(|c| (c.gpu, c.userd, c.userd_aperture))
+    }
+
+    /// Returns `Some(gpu)` if a still-bound channel matching `(client, handle)` was moved to
+    /// `retire_pending` when its RM fd closed before UVM tore down the channel. `None` once
+    /// recovery has unbound the channel and freed its slot.
+    pub fn retire_pending_gpu(&self, client: u32, handle: u32) -> Option<u32> {
+        if client == 0 || handle == 0 {
+            return None;
+        }
+        self.channels
+            .iter()
+            .flatten()
+            .find(|ch| {
+                ch.retire_pending && ch.retire_client == client && ch.retire_handle == handle
+            })
+            .map(|ch| ch.gpu)
     }
 
     /// Whether the channel at instance `inst` on `gpu` is `faulting` or a channel of
@@ -3842,6 +3862,8 @@ impl<A: RmAlloc> Table<A> {
             rm_group,
             group_id: group.id,
             retire_pending: false,
+            retire_client: 0,
+            retire_handle: 0,
             fault_rc_queued: None,
         });
         if group.in_use && !flag_3b0 {
@@ -7224,6 +7246,8 @@ impl<A: RmAlloc> Table<A> {
             // updated image without this channel.
             if let Some(ch) = self.channels[index].as_mut() {
                 ch.retire_pending = true;
+                ch.retire_client = client;
+                ch.retire_handle = handle;
                 ch.bound = true;
                 ch.on_runlist = false;
                 ch.client = 0;
@@ -7738,6 +7762,8 @@ mod unit_tests {
                 context_bound: false,
                 rm_group: 0,
                 retire_pending: false,
+                retire_client: 0,
+                retire_handle: 0,
                 fault_rc_queued: None,
             });
         }
@@ -8083,6 +8109,8 @@ mod unit_tests {
             context_bound: false,
             rm_group: 0,
             retire_pending: false,
+            retire_client: 0,
+            retire_handle: 0,
             fault_rc_queued: None,
         });
     }
@@ -8337,6 +8365,8 @@ mod unit_tests {
             context_bound: false,
             rm_group: 0,
             retire_pending: false,
+            retire_client: 0,
+            retire_handle: 0,
             fault_rc_queued: None,
         });
 
@@ -8584,6 +8614,8 @@ mod unit_tests {
                 context_bound: false,
                 rm_group: 0,
                 retire_pending: false,
+                retire_client: 0,
+                retire_handle: 0,
                 fault_rc_queued: None,
             });
         }
@@ -8843,6 +8875,8 @@ mod unit_tests {
             context_bound: false,
             rm_group: 0,
             retire_pending: false,
+            retire_client: 0,
+            retire_handle: 0,
             fault_rc_queued: None,
         });
 
@@ -8930,6 +8964,8 @@ mod unit_tests {
             context_bound: false,
             rm_group: 0,
             retire_pending: false,
+            retire_client: 0,
+            retire_handle: 0,
             fault_rc_queued: None,
         });
         eng.pending_blocked = true;
@@ -9293,6 +9329,8 @@ mod unit_tests {
             context_bound: false,
             rm_group: 0,
             retire_pending: false,
+            retire_client: 0,
+            retire_handle: 0,
             fault_rc_queued: None,
         });
         let c2 = table.channels.alloc_slot().unwrap();
@@ -9345,6 +9383,8 @@ mod unit_tests {
             context_bound: false,
             rm_group: 0,
             retire_pending: false,
+            retire_client: 0,
+            retire_handle: 0,
             fault_rc_queued: None,
         });
 
@@ -9480,6 +9520,8 @@ mod unit_tests {
                     context_bound: true,
                     rm_group: 0,
                     retire_pending: false,
+                    retire_client: 0,
+                    retire_handle: 0,
                     fault_rc_queued: None,
                     roots: None,
                 });

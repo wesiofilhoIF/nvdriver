@@ -538,9 +538,13 @@ struct SysmemPageTree {
     /// Empty page tables in `pages` that no PDE points at any more ([`Self::detach_tables_under_2m`]), for the next
     /// caller that needs one ([`Self::take_detached_table`]).
     detached_tables: KernelVec<u32>,
-    /// External memory pins retained across a `PreUnmapFailed` VA-space teardown until
-    /// [`Self::destroy`] confirms the tree is retired and invalidated.
+    /// External memory pins this tree took over because the GPU may still reach the memory through
+    /// it (an aborted or unconfirmed unmap, an unconfirmed map rollback, a kept GPU VA space).
+    /// [`Self::destroy`] releases them, once the tree is retired and invalidated.
     deferred_external_pins: KernelVec<u32>,
+    /// The retained channels of a kept GPU VA space (`detach_channel` with `keep`);
+    /// [`Self::destroy`] releases them.
+    kept_channels: KernelVec<u64>,
     semaphore_pools: KernelVec<Option<SemaphoreMapping>>,
     /// The windows held by a valid 2 MiB PTE that have unmapped pages ([`Pde0Entry::set_unmapped`]).
     unmapped: KernelVec<UnmappedPages>,
@@ -615,6 +619,7 @@ impl SysmemPageTree {
             reserved_pages: [const { KernelVec::new() }; 6],
             detached_tables: KernelVec::new(),
             deferred_external_pins: KernelVec::new(),
+            kept_channels: KernelVec::new(),
             semaphore_pools: KernelVec::new(),
             unmapped: KernelVec::new(),
             unmapped_lost: false,
@@ -648,7 +653,8 @@ impl SysmemPageTree {
             // SAFETY: byte-wise volatile zeroing clears scalar fields and padding without `memset`.
             unsafe { ptr::write_volatile(bytes.add(i), 0) };
         }
-        // SAFETY: explicit writes initialize non-scalar fields regardless of representation.
+        // SAFETY: explicit writes initialize non-scalar fields regardless of representation; the
+        // caller gives a valid, aligned and writable `dst`.
         unsafe {
             ptr::write_volatile(ptr::addr_of_mut!((*dst).hold), TreeHold::Normal);
             ptr::write_volatile(ptr::addr_of_mut!((*dst).vid), None);
@@ -665,6 +671,7 @@ impl SysmemPageTree {
                 ptr::addr_of_mut!((*dst).deferred_external_pins),
                 KernelVec::new(),
             );
+            ptr::write_volatile(ptr::addr_of_mut!((*dst).kept_channels), KernelVec::new());
             ptr::write_volatile(ptr::addr_of_mut!((*dst).semaphore_pools), KernelVec::new());
             ptr::write_volatile(ptr::addr_of_mut!((*dst).unmapped), KernelVec::new());
         }
@@ -1115,9 +1122,13 @@ impl SysmemPageTree {
         for &pin in self.deferred_external_pins.iter() {
             // SAFETY: a tree goes only under the RM API node lock (ioctl, file release, deferred drain, PCI
             // retirement), and each pin is dropped once: the list is cleared below.
-            unsafe { rmapi_node::uvm_unpin_memory(pin) };
+            release_external_pin(pin);
         }
         self.deferred_external_pins.clear_and_free();
+        for &channel in self.kept_channels.iter() {
+            release_retained_channel(channel);
+        }
+        self.kept_channels.clear_and_free();
         let dev = self.dev;
         #[cfg(not(nv_rs_edu_guest))]
         if self.active && crate::gsp_route::route_trace() {
@@ -3856,6 +3867,57 @@ fn find_held_tree(token: u64) -> Option<&'static SysmemPageTree> {
     trees.iter().find(|t| t.active && t.token == token)
 }
 
+/// Drops a reference `Backend::pin_external` gave.
+fn release_external_pin(pin: u32) {
+    #[cfg(test)]
+    tests::note_released_pin(pin);
+    // SAFETY: page trees change and UVM ioctls run under the RM API node's lock (taken before
+    // `nv_rs_uvm_lock`), which is what `uvm_unpin_memory` asks for.
+    unsafe { rmapi_node::uvm_unpin_memory(pin) };
+}
+
+/// `ReleaseChannel` for a channel `Backend::retain_channel_into` gave. That takes no RM reference
+/// (the token only names the channel), so nothing is left to drop here; the fault handler's
+/// instance table entry goes in `remove_user_channel` or with the tree (`va_space_gone`).
+fn release_retained_channel(_channel: u64) {
+    #[cfg(test)]
+    tests::note_released_channel(_channel);
+}
+
+/// Room in `list` for `count` entries beyond those in it, for [`hand_over_to_tree`].
+fn reserve_hand_over<T>(list: &mut KernelVec<T>, count: usize) -> NvStatus {
+    match list.len().checked_add(count) {
+        Some(required) if list.reserve_total(required) => status::OK,
+        _ => status::NO_MEMORY,
+    }
+}
+
+/// Makes the tree of GPU VA space `token` the owner of `value`, which `list` picks the place for.
+/// Never allocates: [`reserve_hand_over`] made the room, and without room the caller stays the
+/// owner. A tree that is gone (its GPU was retired) reaches nothing any more: `release` runs now.
+fn hand_over_to_tree<T>(
+    token: u64,
+    value: T,
+    list: impl FnOnce(&mut SysmemPageTree) -> &mut KernelVec<T>,
+    release: impl FnOnce(T),
+) -> Result<(), Unavailable> {
+    let Some(tree) = find_tree_mut(token) else {
+        if find_held_tree(token).is_some() {
+            return Err(Unavailable("the page tree no longer takes references over"));
+        }
+        release(value);
+        return Ok(());
+    };
+    let list = list(tree);
+    if list.len() < list.cap() && list.push(value).is_some() {
+        Ok(())
+    } else {
+        Err(Unavailable(
+            "no room reserved for a reference the page tree takes over",
+        ))
+    }
+}
+
 fn find_tree(token: u64) -> Option<&'static SysmemPageTree> {
     let trees = unsafe { &*ptr::addr_of!(PAGE_TREES) };
     trees
@@ -5467,8 +5529,9 @@ impl Backend for KernelUvmBackend {
 
     fn keep_gpu_va_space(&mut self, gpu_va_space: u64) -> Result<(), Unavailable> {
         // A channel in it was not confirmed stopped, so the GPU may still walk this tree and reach what it maps: no
-        // UNSET, unmap or free, as for a failed UNSET above. Token 0 (no RM client handle is 0) keeps any later
-        // lookup or `alloc_tree` from finding it again; `Kept` prevents changes to its mappings.
+        // UNSET, unmap or free, as for a failed UNSET above. `destroy` releases the pins and channels handed over
+        // before this, when the GPU goes or the module unloads (`cleanup`). Token 0 (no RM client handle is 0) keeps any
+        // later lookup or `alloc_tree` from finding it again; `Kept` prevents changes to its mappings.
         if let Some(tree) = find_tree_mut(gpu_va_space) {
             // its HMM pages are held (not unmapped) by normal teardown/range paths; a CPU invalidation still clears
             // their PTE and confirms the TLB invalidate first (nv_rs_uvm_hmm_retire_sync in uvm_node.c). A tree that
@@ -5873,15 +5936,9 @@ impl Backend for KernelUvmBackend {
         gpu_va_space: u64,
         count: usize,
     ) -> Result<NvStatus, Unavailable> {
-        if let Some(tree) = find_tree_mut(gpu_va_space) {
-            let Some(required) = tree.deferred_external_pins.len().checked_add(count) else {
-                return Ok(status::NO_MEMORY);
-            };
-            if !tree.deferred_external_pins.reserve_total(required) {
-                return Ok(status::NO_MEMORY);
-            }
-        }
-        Ok(status::OK)
+        Ok(find_tree_mut(gpu_va_space).map_or(status::OK, |tree| {
+            reserve_hand_over(&mut tree.deferred_external_pins, count)
+        }))
     }
 
     fn defer_external_pin_on_va_space_destroy(
@@ -5889,16 +5946,13 @@ impl Backend for KernelUvmBackend {
         gpu_va_space: u64,
         pin: u32,
     ) -> Result<(), Unavailable> {
-        if let Some(tree) = find_tree_mut(gpu_va_space) {
-            // Capacity is pre-reserved via `reserve_deferred_external_pins` before every external
-            // mapping and middle-split pin insertion so teardown handoff cannot OOM and lose ownership.
-            let pushed = tree.deferred_external_pins.push(pin);
-            debug_assert!(
-                pushed.is_some(),
-                "deferred_external_pins must have pre-reserved capacity"
-            );
-        }
-        Ok(())
+        // The room is reserved before every external mapping and middle-split pin insertion.
+        hand_over_to_tree(
+            gpu_va_space,
+            pin,
+            |tree| &mut tree.deferred_external_pins,
+            release_external_pin,
+        )
     }
 
     fn unmap_external(
@@ -5958,7 +6012,7 @@ impl Backend for KernelUvmBackend {
     }
 
     fn unpin_external(&mut self, pin: u32) -> Result<(), Unavailable> {
-        unsafe { rmapi_node::uvm_unpin_memory(pin) };
+        release_external_pin(pin);
         Ok(())
     }
 
@@ -6160,8 +6214,34 @@ impl Backend for KernelUvmBackend {
         Ok(())
     }
 
-    fn release_channel(&mut self, _channel: u64) -> Result<(), Unavailable> {
+    fn release_channel(&mut self, channel: u64) -> Result<(), Unavailable> {
+        release_retained_channel(channel);
         Ok(())
+    }
+
+    #[inline(never)]
+    fn reserve_deferred_channels(
+        &mut self,
+        gpu_va_space: u64,
+        count: usize,
+    ) -> Result<NvStatus, Unavailable> {
+        Ok(find_tree_mut(gpu_va_space).map_or(status::OK, |tree| {
+            reserve_hand_over(&mut tree.kept_channels, count)
+        }))
+    }
+
+    fn defer_channel_release_on_va_space_destroy(
+        &mut self,
+        gpu_va_space: u64,
+        channel: u64,
+    ) -> Result<(), Unavailable> {
+        // The room is reserved when the channel is registered.
+        hand_over_to_tree(
+            gpu_va_space,
+            channel,
+            |tree| &mut tree.kept_channels,
+            release_retained_channel,
+        )
     }
 
     #[inline(never)]
@@ -10395,6 +10475,18 @@ mod tests {
     std::thread_local! {
         static PT_ALLOC_OOM: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
         static PAGES_VEC_GROW_OOM: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+        static RELEASED_PINS: core::cell::RefCell<Vec<u32>> =
+            const { core::cell::RefCell::new(Vec::new()) };
+        static RELEASED_CHANNELS: core::cell::RefCell<Vec<u64>> =
+            const { core::cell::RefCell::new(Vec::new()) };
+    }
+
+    pub(super) fn note_released_pin(pin: u32) {
+        RELEASED_PINS.with(|pins| pins.borrow_mut().push(pin));
+    }
+
+    pub(super) fn note_released_channel(channel: u64) {
+        RELEASED_CHANNELS.with(|channels| channels.borrow_mut().push(channel));
     }
 
     pub(super) fn pt_alloc_oom() -> bool {
@@ -25469,5 +25561,192 @@ mod tests {
         assert_eq!(take_migrate_target(&mut target, OTHER), None);
         assert_eq!(target, None);
         assert_eq!(take_migrate_target(&mut target, FILE), None);
+    }
+
+    /// A hand-over never allocates: past the reserved room the caller stays the owner. A tree that
+    /// is gone reaches nothing any more, so the reference is dropped at once.
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn a_hand_over_needs_reserved_room_or_a_tree_that_is_gone() {
+        const TOKEN: u64 = 0xfeed_1004;
+        let _rm_lock = rmapi_node::lock_test_engine_pool();
+        let page_trees = PageTreesTestGuard::lock();
+        let mut tree = SysmemPageTree::new();
+        tree.token = TOKEN;
+        tree.gpu_id = 0x13;
+        tree.active = true;
+        page_trees.push(tree);
+        RELEASED_PINS.take();
+        RELEASED_CHANNELS.take();
+
+        let mut backend = KernelUvmBackend::default();
+        assert!(backend
+            .defer_external_pin_on_va_space_destroy(TOKEN, 1)
+            .is_err());
+        assert!(backend
+            .defer_channel_release_on_va_space_destroy(TOKEN, 2)
+            .is_err());
+        let tree = find_tree_mut(TOKEN).unwrap();
+        assert_eq!(
+            (tree.deferred_external_pins.cap(), tree.kept_channels.cap()),
+            (0, 0)
+        );
+
+        assert_eq!(backend.reserve_deferred_channels(TOKEN, 3), Ok(status::OK));
+        let cap = find_tree_mut(TOKEN).unwrap().kept_channels.cap();
+        assert!(cap >= 3);
+        for channel in 0..cap as u64 {
+            assert_eq!(
+                backend.defer_channel_release_on_va_space_destroy(TOKEN, channel),
+                Ok(())
+            );
+        }
+        assert!(backend
+            .defer_channel_release_on_va_space_destroy(TOKEN, 99)
+            .is_err());
+        let tree = find_tree_mut(TOKEN).unwrap();
+        assert_eq!(
+            (tree.kept_channels.len(), tree.kept_channels.cap()),
+            (cap, cap)
+        );
+        assert!(RELEASED_PINS.take().is_empty());
+        assert!(RELEASED_CHANNELS.take().is_empty());
+
+        const GONE: u64 = 0xfeed_1005;
+        assert_eq!(
+            backend.defer_external_pin_on_va_space_destroy(GONE, 1),
+            Ok(())
+        );
+        assert_eq!(
+            backend.defer_channel_release_on_va_space_destroy(GONE, 2),
+            Ok(())
+        );
+        assert_eq!(RELEASED_PINS.take(), [1]);
+        assert_eq!(RELEASED_CHANNELS.take(), [2]);
+    }
+
+    /// The end of a kept GPU VA space, as `cleanup` and the removal of its GPU run it: `destroy`
+    /// drops each memory reference (system and video memory) and each channel the tree took over
+    /// exactly once. The objects the user still has stay.
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn destroy_of_a_kept_tree_releases_every_pin_and_channel_once() {
+        use nv_rs_core::rmapi::memory::{Backing, Object};
+        const TOKEN: u64 = 0xc1d0_0001_5c00_0001;
+        const CLIENT: u32 = 0xc1d0_0001;
+        let _rm_lock = rmapi_node::lock_test_engine_pool();
+        let rm_node = rmapi_node::test_rmapi_node();
+        let page_trees = PageTreesTestGuard::lock();
+        let object = |handle, backing| Object {
+            client: CLIENT,
+            handle,
+            gpu: 0x1400,
+            size: PAGE_2M,
+            backing,
+            p2p: 0,
+            device_read_only: false,
+            duped: false,
+        };
+        let system = object(
+            0x5c00_0052,
+            Backing::System {
+                pages: 0x77,
+                contiguous: false,
+                cache: 0,
+                gpu_cacheable: false,
+                kernel_mapped: false,
+                shared: false,
+                pte_kind: 0,
+            },
+        );
+        let video = object(
+            0x5c00_0053,
+            Backing::Video {
+                offset: 0x20_0000,
+                bytes: PAGE_2M,
+                page: PAGE_2M,
+                pte_kind: 6,
+                scatter_id: 0,
+            },
+        );
+        // SAFETY: the fixture owns the node; each borrow ends with its statement.
+        let memory = || unsafe { &mut (*rm_node.node).classes.memory };
+        for object in [system, video] {
+            memory().insert(object).unwrap();
+        }
+
+        let mut tree = SysmemPageTree::new();
+        tree.token = TOKEN;
+        tree.gpu_id = 0x1400;
+        tree.active = true;
+        page_trees.push(tree);
+        RELEASED_PINS.take();
+        RELEASED_CHANNELS.take();
+
+        let mut backend = KernelUvmBackend::default();
+        let pins = [system, video].map(|object| {
+            backend
+                .pin_external(CLIENT, object.handle)
+                .unwrap()
+                .unwrap()
+        });
+        let channels = [
+            (u64::from(CLIENT) << 32) | 0x60,
+            (u64::from(CLIENT) << 32) | 0x72,
+        ];
+        assert_eq!(
+            backend.reserve_deferred_external_pins(TOKEN, pins.len()),
+            Ok(status::OK)
+        );
+        assert_eq!(
+            backend.reserve_deferred_channels(TOKEN, channels.len()),
+            Ok(status::OK)
+        );
+        for pin in pins {
+            assert_eq!(
+                backend.defer_external_pin_on_va_space_destroy(TOKEN, pin),
+                Ok(())
+            );
+        }
+        for channel in channels {
+            assert_eq!(
+                backend.defer_channel_release_on_va_space_destroy(TOKEN, channel),
+                Ok(())
+            );
+        }
+        backend.hold_gpu_va_space(TOKEN).unwrap();
+        backend.keep_gpu_va_space(TOKEN).unwrap();
+        assert!(find_held_tree(TOKEN).is_none());
+        // The kept tree still holds everything.
+        for (object, pin) in [system, video].into_iter().zip(pins) {
+            assert_eq!(
+                memory().check_pin_backing(CLIENT, object.handle, pin),
+                Ok(())
+            );
+        }
+        assert!(RELEASED_PINS.take().is_empty());
+        assert!(RELEASED_CHANNELS.take().is_empty());
+
+        // SAFETY: `page_trees` serializes every user of `PAGE_TREES`, and no borrow is live.
+        let trees = unsafe { &mut *ptr::addr_of_mut!(PAGE_TREES) };
+        let mut pools = SemaphorePoolTable::new();
+        assert_eq!(trees.as_slice()[0].hold, TreeHold::Kept);
+        retire_page_trees(trees.as_mut_slice(), &mut pools, |_| true);
+        assert_eq!(RELEASED_PINS.take(), pins);
+        assert_eq!(RELEASED_CHANNELS.take(), channels);
+        for pin in pins {
+            assert!(memory().find(0, pin).is_none());
+        }
+        let tree = &trees.as_slice()[0];
+        assert!(!tree.active);
+        assert!(tree.deferred_external_pins.is_empty() && tree.kept_channels.is_empty());
+        // Nothing is left for a second pass or for `destroy` of a reused slot.
+        trees.as_mut_slice()[0].destroy(&mut pools);
+        assert!(RELEASED_PINS.take().is_empty());
+        assert!(RELEASED_CHANNELS.take().is_empty());
+        for object in [system, video] {
+            assert!(memory().find(CLIENT, object.handle).is_some());
+        }
+        pools.pools.clear_and_free();
     }
 }

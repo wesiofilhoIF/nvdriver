@@ -11077,3 +11077,60 @@ fn a_debugger_reads_and_clears_the_sm_errors_of_its_context() {
         assert_eq!(clear(&mut world, 0, sms), 0);
     }
 }
+
+/// A channel whose RM fd closed before UVM unregistered it stays discoverable by
+/// `retire_pending_gpu` until runlist recovery frees its slot.
+#[test]
+fn retire_pending_gpu_finds_a_closed_channel_until_it_is_recovered() {
+    let mut world = f17_world();
+    let client = world.client;
+    let gpu = world
+        .node
+        .classes
+        .channels
+        .channel(client, CH0)
+        .unwrap()
+        .gpu;
+    let lookup = |world: &World, client: u32, handle: u32| {
+        world
+            .node
+            .classes
+            .channels
+            .retire_pending_gpu(client, handle)
+    };
+    assert_eq!(lookup(&world, client, CH0), None);
+    world.engine.fail = Some(("runlist-begin", NvStatus(0x65)));
+    assert_eq!(world.free(CH0), 0);
+    let table = &world.node.classes.channels;
+    assert!(table.channel(client, CH0).is_none());
+    assert!(table
+        .channels
+        .iter()
+        .flatten()
+        .any(|c| c.retire_pending && c.bound && (c.client, c.handle) == (0, 0)));
+    assert_eq!(lookup(&world, client, CH0), Some(gpu));
+    assert_eq!(lookup(&world, client, CH1), None);
+    assert_eq!(lookup(&world, client + 1, CH0), None);
+    for (client, handle) in [(0, 0), (0, CH0), (client, 0)] {
+        assert_eq!(lookup(&world, client, handle), None);
+    }
+    world.engine.fail = None;
+    let mut timeslice = [0u8; 8];
+    timeslice[..8].copy_from_slice(&1024u64.to_le_bytes());
+    assert_eq!(
+        world.control(TSG, channel::CMD_SET_TIMESLICE, &timeslice).0,
+        0
+    );
+    assert_eq!(lookup(&world, client, CH0), None);
+}
+
+/// A channel whose removal from the runlist is confirmed leaves nothing behind.
+#[test]
+fn retire_pending_gpu_is_none_after_a_confirmed_free() {
+    let mut world = f17_world();
+    let client = world.client;
+    assert_eq!(world.free(CH0), 0);
+    let table = &world.node.classes.channels;
+    assert!(table.channels.iter().flatten().next().is_none());
+    assert_eq!(table.retire_pending_gpu(client, CH0), None);
+}

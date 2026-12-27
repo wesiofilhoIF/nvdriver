@@ -4054,8 +4054,22 @@ pub(crate) unsafe fn stop_channel_context(
 ) -> nv_rs_core::uvm::channel_stop::ChannelStop {
     use nv_rs_core::uvm::channel_stop::ChannelStop;
     unsafe {
-        // a GA10x channel lives in GSP-RM; it is stopped and its context evicted there
+        // a GA10x channel lives in GSP-RM; it is stopped and its context evicted there.
+        // Still check `retire_pending_gpu` if it returned `Stopped`, so handle reuse from a
+        // pre-GSP GPU onto a GA10x GPU cannot mask an old bound channel.
         if let Some(stop) = crate::gsp_route::ga10x_stop_channel(client, handle, immediate) {
+            if stop == ChannelStop::Stopped {
+                let ptr = RMAPI_NODE_PTR;
+                if !ptr.is_null()
+                    && (*ptr)
+                        .classes
+                        .channels
+                        .retire_pending_gpu(client, handle)
+                        .is_some()
+                {
+                    return ChannelStop::Unconfirmed;
+                }
+            }
             return stop;
         }
         let ptr = RMAPI_NODE_PTR;
@@ -4063,10 +4077,18 @@ pub(crate) unsafe fn stop_channel_context(
             return ChannelStop::Stopped;
         }
         let node = &mut *ptr;
+        // Check `retire_pending_gpu` BEFORE `stop_live_channel` so handle reuse while an earlier
+        // channel is still `retire_pending` still stops the new channel but cannot return a false
+        // `Stopped`.
+        let retired_pending = node
+            .classes
+            .channels
+            .retire_pending_gpu(client, handle)
+            .is_some();
         let engines = &mut *ptr::addr_of_mut!(LIVE_ENGINES);
         let evict = stop_live_channel(&mut node.classes.channels, engines, client, handle);
         // Only a stop that could not be made is unconfirmed; a preempt timeout is a stop.
-        if evict.is_some_and(live_stop_unconfirmed) {
+        if retired_pending || evict.is_some_and(live_stop_unconfirmed) {
             return ChannelStop::Unconfirmed;
         }
         ChannelStop::Stopped

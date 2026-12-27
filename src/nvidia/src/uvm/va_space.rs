@@ -534,8 +534,10 @@ pub trait Backend {
     /// Instead of the teardown of a GPU VA space in which a channel was not confirmed
     /// stopped ([`ChannelStop::Unconfirmed`]): no `UnsetPageDirectory`, unmap or free. The
     /// page tree and every mapping in it stay, nothing finds or reuses the tree again, and
-    /// memory a mapping in it reaches is not freed while the mapping is there. Not in stock
-    /// (see `channel_stop`).
+    /// memory a mapping in it reaches is not freed while the mapping is there. The pins and
+    /// channels handed over before this call (`defer_external_pin_on_va_space_destroy`,
+    /// `defer_channel_release_on_va_space_destroy`) go when the backend destroys the kept
+    /// tree. Not in stock (see `channel_stop`).
     fn keep_gpu_va_space(&mut self, gpu_va_space: u64) -> Result<(), Unavailable>;
     /// The external map request needs a free bookkeeping slot on this GPU.
     fn external_map_table_full(&mut self, _gpu: u8) {}
@@ -631,11 +633,14 @@ pub trait Backend {
     ) -> Result<NvStatus, Unavailable> {
         Ok(status::OK)
     }
-    /// Attaches an external memory pin to `gpu_va_space` when the GPU may still reach the memory: a
-    /// per-mapping unmap aborted during VA-space teardown (`UnmapOutcome::PreUnmapFailed`), or an
-    /// unmap or the rollback of a failed map was not confirmed. The pin stays held while the page
-    /// tree may still be walked and is released via `unpin_external` only once
-    /// [`Self::destroy_gpu_va_space`] confirms the tree is retired and destroyed.
+    /// Hands an external memory pin (`map.pin`) over to `gpu_va_space` when the GPU may still
+    /// reach the memory through it: per-mapping unmap aborted during VA-space teardown
+    /// (`UnmapOutcome::PreUnmapFailed`), the TLB invalidate of an unmap or of a map rollback was
+    /// not confirmed (`UnmapOutcome::PostUnmapUnconfirmed`), or the GPU VA space is about to be
+    /// kept whole ([`Self::keep_gpu_va_space`]). The pin is released as by `unpin_external` only
+    /// once the page tree is destroyed. The capacity comes from
+    /// [`Self::reserve_deferred_external_pins`]: this never allocates. On an error the caller
+    /// still owns the pin.
     fn defer_external_pin_on_va_space_destroy(
         &mut self,
         _gpu_va_space: u64,
@@ -788,6 +793,25 @@ pub trait Backend {
     fn stop_channel(&mut self, channel: u64, immediate: bool) -> Result<ChannelStop, Unavailable>;
     /// The deferred channel free: fault buffer flush and `ReleaseChannel`.
     fn release_channel(&mut self, channel: u64) -> Result<(), Unavailable>;
+    /// Reserves room in `gpu_va_space` for the retained channels of up to `count` registrations,
+    /// so [`Self::defer_channel_release_on_va_space_destroy`] never allocates.
+    fn reserve_deferred_channels(
+        &mut self,
+        _gpu_va_space: u64,
+        _count: usize,
+    ) -> Result<NvStatus, Unavailable> {
+        Ok(status::OK)
+    }
+    /// Hands a retained channel over to a GPU VA space that is about to be kept whole
+    /// ([`Self::keep_gpu_va_space`]): the backend releases it as [`Self::release_channel`] does
+    /// once the page tree is destroyed. On an error the caller still owns the channel.
+    fn defer_channel_release_on_va_space_destroy(
+        &mut self,
+        _gpu_va_space: u64,
+        _channel: u64,
+    ) -> Result<(), Unavailable> {
+        Ok(())
+    }
     /// `uvm_mem_alloc` of zeroed system memory and its kernel CPU mapping.
     fn semaphore_pool_alloc(&mut self, base: u64, length: u64) -> Result<NvStatus, Unavailable>;
     /// `uvm_mem_map_gpu_kernel`.
@@ -1502,9 +1526,31 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         self.map_count -= gap;
     }
 
+    /// Hands the memory references of every mapping of `gpu` over to its GPU VA space `token`
+    /// and drops the entries. On a backend error the entries already handed over are dropped, so
+    /// each reference has one owner.
+    fn defer_gpu_maps(
+        &mut self,
+        backend: &mut impl Backend,
+        gpu: u8,
+        token: u64,
+    ) -> Result<(), Unavailable> {
+        let (first, last) = self.maps_within(gpu, 0, u64::MAX);
+        for index in first..last {
+            let pin = self.maps[index].pin;
+            if let Err(error) = backend.defer_external_pin_on_va_space_destroy(token, pin) {
+                self.remove_maps(first, index);
+                return Err(error);
+            }
+        }
+        self.remove_maps(first, last);
+        Ok(())
+    }
+
     /// Unmaps through `token` (none: forget only) and drops `gpu`'s mappings inside
-    /// `[base, end]`, in address order; `unpin` also drops the reference each one holds to
-    /// its memory. Returns [`UnmapOutcome::PostUnmapUnconfirmed`] with the first non-OK
+    /// `[base, end]`, in address order, and the reference each one holds to its memory (after an
+    /// unconfirmed invalidate the GPU VA space takes it over). Returns
+    /// [`UnmapOutcome::PostUnmapUnconfirmed`] with the first non-OK
     /// post-unmap status when any mapping's TLB invalidate could not be confirmed, after
     /// clearing remaining entries. A [`UnmapOutcome::PreUnmapFailed`] (a boundary split had
     /// no memory or timed out before unmapping anything in that mapping) stops the walk instead:
@@ -1516,7 +1562,6 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         backend: &mut impl Backend,
         gpu: u8,
         token: Option<u64>,
-        unpin: bool,
         base: u64,
         end: u64,
     ) -> Result<UnmapOutcome, Unavailable> {
@@ -1537,11 +1582,9 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             };
             match outcome {
                 UnmapOutcome::Ok => {
-                    if unpin {
-                        if let Err(error) = backend.unpin_external(map.pin) {
-                            self.remove_maps(first, index);
-                            return Err(error);
-                        }
+                    if let Err(error) = backend.unpin_external(map.pin) {
+                        self.remove_maps(first, index);
+                        return Err(error);
                     }
                 }
                 UnmapOutcome::PreUnmapFailed(st) => {
@@ -1552,10 +1595,10 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                     return Ok(UnmapOutcome::PreUnmapFailed(st));
                 }
                 UnmapOutcome::PostUnmapUnconfirmed(st) => {
-                    // An unconfirmed invalidate keeps the pin: the GPU may still reach the memory. It goes with the
-                    // page tree, whose end is a confirmed invalidate.
-                    if unpin
-                        && let Some(token) = token
+                    // The GPU may still reach the memory, so its reference goes to the page tree
+                    // and is dropped with it. Only a live tree gives this outcome (`token`), and
+                    // the room was reserved before the mapping was made.
+                    if let Some(token) = token
                         && let Err(error) =
                             backend.defer_external_pin_on_va_space_destroy(token, map.pin)
                     {
@@ -2408,7 +2451,8 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
     /// `gpu_va_space_stop_all_channels` and `remove_gpu_va_space` with its deferred frees.
     /// When a channel of the GPU VA space was not confirmed stopped, now or before
     /// (`unstopped_gpus`), the bookkeeping goes the same way but nothing is unmapped,
-    /// released or destroyed: the GPU VA space is kept whole (`Backend::keep_gpu_va_space`).
+    /// released or destroyed: the GPU VA space is kept whole (`Backend::keep_gpu_va_space`) and
+    /// takes over the channels and the memory references of its external mappings.
     fn remove_gpu_va_space(
         &mut self,
         backend: &mut impl Backend,
@@ -2426,22 +2470,18 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                 self.detach_channel(backend, index, keep)?;
             }
         }
-        // A kept tree may still be walked: its mappings keep their memory.
-        // The tree is destroyed below (or kept whole), which retires every remaining PTE, so
-        // neither a pre-unmap split failure nor an unconfirmed invalidate stops teardown.
-        // When `!keep` and per-mapping unmap aborted (`PreUnmapFailed`), hand the remaining pins
-        // to the GPU VA space so they stay held until tree destruction confirms retirement.
-        if matches!(
-            self.unmap_maps_within(backend, gpu, (!keep).then_some(token), !keep, 0, u64::MAX)?,
-            UnmapOutcome::PreUnmapFailed(_)
-        ) {
-            let (first, last) = self.maps_within(gpu, 0, u64::MAX);
-            if !keep {
-                for map in &self.maps[first..last] {
-                    backend.defer_external_pin_on_va_space_destroy(token, map.pin)?;
-                }
-            }
-            self.remove_maps(first, last);
+        // A kept tree may still be walked: its mappings stay and keep their memory.
+        // Otherwise the tree is destroyed below, which retires every remaining PTE, so neither a
+        // pre-unmap split failure nor an unconfirmed invalidate stops teardown. For a kept tree,
+        // or when the unmap aborted (`PreUnmapFailed`), the remaining pins go to the GPU VA space
+        // while `token` still names it, and stay held until its page tree is destroyed.
+        if keep
+            || matches!(
+                self.unmap_maps_within(backend, gpu, Some(token), 0, u64::MAX)?,
+                UnmapOutcome::PreUnmapFailed(_)
+            )
+        {
+            self.defer_gpu_maps(backend, gpu, token)?;
         }
         for range in self.ranges[..self.range_count].iter_mut().flatten() {
             let length = range.end - range.start + 1;
@@ -2750,7 +2790,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                 if result != status::OK {
                     if backend.external_map_rollback_pending(token) {
                         // Rollback TLB invalidation was not confirmed: quarantine the GPU VA
-                        // space and retain the pin so backing cannot be freed while cached GPU
+                        // space and hand it the pin so backing cannot be freed while cached GPU
                         // translations may survive. The page tree releases it when it is destroyed.
                         backend.defer_external_pin_on_va_space_destroy(token, pin)?;
                         self.quarantine_gpu_va_space(backend, gpu.id, Some(token))?;
@@ -2793,7 +2833,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                     if mapped >> gpu & 1 != 0 {
                         let token = self.gpu_va_space(gpu);
                         if matches!(
-                            self.unmap_maps_within(backend, gpu, token, true, base, end)?,
+                            self.unmap_maps_within(backend, gpu, token, base, end)?,
                             UnmapOutcome::PostUnmapUnconfirmed(_)
                         ) {
                             self.quarantine_gpu_va_space(backend, gpu, token)?;
@@ -2940,14 +2980,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             RangeKind::External => {
                 for gpu in 0..MAX_GPUS as u8 {
                     let token = self.gpu_va_space(gpu);
-                    match self.unmap_maps_within(
-                        backend,
-                        gpu,
-                        token,
-                        true,
-                        range.start,
-                        range.end,
-                    )? {
+                    match self.unmap_maps_within(backend, gpu, token, range.start, range.end)? {
                         UnmapOutcome::Ok => {}
                         UnmapOutcome::PreUnmapFailed(st) => return Ok(st),
                         UnmapOutcome::PostUnmapUnconfirmed(_) => {
@@ -3329,7 +3362,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         // Mappings fully covered by [base, end], then a tail that runs past `end`.
         let tail = self.maps[last - 1];
         let trim_tail = tail.end > end && last > whole;
-        match self.unmap_maps_within(backend, gpu_id, Some(token), true, base, end)? {
+        match self.unmap_maps_within(backend, gpu_id, Some(token), base, end)? {
             UnmapOutcome::Ok => {}
             UnmapOutcome::PreUnmapFailed(st) => {
                 // `unmap_maps_within` quarantined for its own unconfirmed invalidates; this covers the head trim's
@@ -3668,6 +3701,11 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         if result == status::OK && slot.is_none() {
             result = status::NO_MEMORY;
         }
+        // Room for every channel now, so a teardown that keeps the GPU VA space cannot run out
+        // of memory (`detach_channel`).
+        if result == status::OK {
+            result = backend.reserve_deferred_channels(token, self.registered_channels() + 1)?;
+        }
         let mut channel = Channel {
             gpu: gpu.id,
             client: rm.client,
@@ -3906,7 +3944,8 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
     }
 
     /// Drops the channel and its references on its resource ranges. With `keep` (its GPU VA
-    /// space is kept whole, `remove_gpu_va_space`) nothing is unmapped or released.
+    /// space is kept whole, `remove_gpu_va_space`) nothing is unmapped or released: the GPU VA
+    /// space takes the retained channel over.
     fn detach_channel(
         &mut self,
         backend: &mut impl Backend,
@@ -3919,6 +3958,10 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         else {
             return Ok(());
         };
+        if keep && let Some(va_token) = self.gpu_va_space(gpu) {
+            // First, so that on an error the channel is still registered.
+            backend.defer_channel_release_on_va_space_destroy(va_token, token)?;
+        }
         for slot in 0..count {
             let start = self.channels[index].as_ref().unwrap().ranges[slot];
             self.release_channel_range_at(backend, gpu, start, keep)?;

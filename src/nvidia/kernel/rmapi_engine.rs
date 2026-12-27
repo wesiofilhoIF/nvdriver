@@ -11684,47 +11684,50 @@ impl LiveEngine {
                 let ctl = self.rd32(0x40_0500);
                 self.wr32(0x40_0500, ctl | 0x1_0000);
                 // A failed write is not noticed, as with the writes below.
-                let served = serve_gv100_sw_method(self, trap_addr, trap_data, class);
-                match method {
-                    _ if served != Ok(None) => {}
-                    // NVC3C0_SET_RESERVED_SW_METHOD07 (`_nv033593rm`, slot +0xb70)
-                    0x023c => match trap_data & 3 {
-                        1 => {
-                            let v = self.rd32(0x40_7024);
-                            self.wr32(0x40_7024, v & !0x0200_0000);
+                // Volta-only reserved SW methods (`0x40_7024` / `0x41_9bf0` do not exist on Pascal).
+                if self.arch_mode == EngineArchMode::VoltaGv100 {
+                    let served = serve_gv100_sw_method(self, trap_addr, trap_data, class);
+                    match method {
+                        _ if served != Ok(None) => {}
+                        // NVC3C0_SET_RESERVED_SW_METHOD07 (`_nv033593rm`, slot +0xb70)
+                        0x023c => match trap_data & 3 {
+                            1 => {
+                                let v = self.rd32(0x40_7024);
+                                self.wr32(0x40_7024, v & !0x0200_0000);
+                            }
+                            2 => {
+                                let v = self.rd32(0x40_7024);
+                                self.wr32(0x40_7024, v | 0x0200_0000);
+                            }
+                            _ => {}
+                        },
+                        // NVC3C0_SET_RESERVED_SW_METHOD06 (`_nv033606rm`, slot +0xb60)
+                        0x0238 => {
+                            let mut v = self.rd32(0x41_9bf0);
+                            if (trap_data & 2) != 0 {
+                                v |= 0x20;
+                            } else {
+                                v &= !0x20;
+                            }
+                            if (trap_data & 4) != 0 {
+                                v |= 0x400;
+                            } else {
+                                v &= !0x400;
+                            }
+                            self.wr32(0x41_9bf0, v);
                         }
-                        2 => {
-                            let v = self.rd32(0x40_7024);
-                            self.wr32(0x40_7024, v | 0x0200_0000);
+                        // NVC3C0_SET_RESERVED_SW_METHOD12 (`_nv033585rm`, slot +0xb78)
+                        0x0250 => {
+                            let v = self.rd32(0x41_9bf0);
+                            let next = if (trap_data & 1) != 0 {
+                                v | 0x1000_0000
+                            } else {
+                                v & !0x1000_0000
+                            };
+                            self.wr32(0x41_9bf0, next);
                         }
                         _ => {}
-                    },
-                    // NVC3C0_SET_RESERVED_SW_METHOD06 (`_nv033606rm`, slot +0xb60)
-                    0x0238 => {
-                        let mut v = self.rd32(0x41_9bf0);
-                        if (trap_data & 2) != 0 {
-                            v |= 0x20;
-                        } else {
-                            v &= !0x20;
-                        }
-                        if (trap_data & 4) != 0 {
-                            v |= 0x400;
-                        } else {
-                            v &= !0x400;
-                        }
-                        self.wr32(0x41_9bf0, v);
                     }
-                    // NVC3C0_SET_RESERVED_SW_METHOD12 (`_nv033585rm`, slot +0xb78)
-                    0x0250 => {
-                        let v = self.rd32(0x41_9bf0);
-                        let next = if (trap_data & 1) != 0 {
-                            v | 0x1000_0000
-                        } else {
-                            v & !0x1000_0000
-                        };
-                        self.wr32(0x41_9bf0, next);
-                    }
-                    _ => {}
                 }
                 self.wr32(0x40_0100, 0x10);
             }
