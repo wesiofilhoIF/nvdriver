@@ -152,6 +152,66 @@ fn retire_reset_failed_injection_characterization() {
         );
     }
 
+    // Phase 3 - record the rail restoration itself. Synthesize the arm-time window
+    // and PWM snapshot (the same internally consistent values the core Window tests
+    // use: Pwm([0xa0,0x50,0xa0,0x3b]), cap 62, driven lines decoding to code 85,
+    // floor 82), seed the emulated registers so every watched word matches the
+    // snapshot EXCEPT the channel-0 period (deliberately wrong at 0xb0, to prove the
+    // restore write lands), keep the reset failure armed, and run the REAL
+    // retire_reset_and_restore once more. CHARACTERIZATION only: the production code
+    // restores rails AFTER a failed reset - existing behaviour, explicitly NOT
+    // desirable and NOT silicon proof; every register lives in the dma-mock
+    // emulation, no hardware is touched.
+    {
+        let rtos = rtos_storage.get();
+        let mut synthetic_window = Window::default();
+        synthetic_window
+            .rails(
+                &Pwm([0xa0, 0x50, 0xa0, 0x3b]),
+                62,
+                &[0x7000, 0x2000, 0x7000, 0x2000, 0x7000, 0x2000, 0x7000],
+                82,
+            )
+            .expect("synthetic window values must be internally consistent");
+        rtos.window = synthetic_window;
+        rtos.snapshot = Some(Pwm([0xa0, 0x50, 0xa0, 0x3b]));
+        rtos.running = true;
+    }
+    // Seed the emulated registers: PWM words per the snapshot (channel-0 period
+    // deliberately wrong), VID lines per the snapshot pattern. Offsets mirror the
+    // core gp100_guard test board (PWM register list + pub VID_LINES).
+    unsafe {
+        fixture_mmio_set(0x20340, 0xb0); // WRONG on purpose: restore must overwrite
+        fixture_mmio_set(0x20344, 0x50);
+        fixture_mmio_set(0x20348, 0xa0);
+        fixture_mmio_set(0x2034c, 0x3b);
+        for (index, &register) in nv_rs_core::gpu::gp100_guard::VID_LINES.iter().enumerate() {
+            let value = [0x7000u32, 0x2000, 0x7000, 0x2000, 0x7000, 0x2000, 0x7000][index];
+            fixture_mmio_set(u64::from(register), value);
+        }
+    }
+    let writes_before_phase3 = unsafe { fixture_mmio_writes() };
+    {
+        let rtos = rtos_storage.get();
+        // SAFETY: production private method of Rtos; disjoint borrows owned here.
+        rtos.retire_reset_and_restore(&mut guard);
+        assert!(
+            rtos.running,
+            "CHARACTERIZATION defect F1 (again): failed reset still leaves running set"
+        );
+    }
+    assert!(
+        unsafe { fixture_mmio_writes() } >= writes_before_phase3 + 4,
+        "the rail restore wrote the PWM words after the FAILED reset"
+    );
+    let restored_period = guard.read(0x20340).expect("readback emulated");
+    assert_eq!(
+        restored_period, 0xa0,
+        "CHARACTERIZATION: the snapshot period word was written over the seeded wrong \
+         value despite the failed reset (emulated evidence of the rail-restore write)"
+    );
+
+
     drop(rtos_storage);
     drop(guard);
     drop(lease);
