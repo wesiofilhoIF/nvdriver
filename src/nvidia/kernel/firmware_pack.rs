@@ -21,6 +21,13 @@ unsafe extern "C" {
         size: *mut usize,
         handle: *mut *mut c_void,
     ) -> i32;
+    fn nv_rs_firmware_request_nowarn(
+        pci: *mut c_void,
+        name: *const u8,
+        data: *mut *const u8,
+        size: *mut usize,
+        handle: *mut *mut c_void,
+    ) -> i32;
     fn nv_rs_firmware_release(handle: *mut c_void);
 }
 
@@ -52,6 +59,66 @@ impl Drop for FirmwareFile {
     fn drop(&mut self) {
         // SAFETY: the handle came from `request_cstr`, and this is its only owner.
         unsafe { nv_rs_firmware_release(self.0.handle.as_ptr()) };
+    }
+}
+
+pub(crate) struct FirmwareBytes {
+    handle: NonNull<c_void>,
+    data: NonNull<u8>,
+    size: usize,
+}
+
+impl FirmwareBytes {
+    /// Request one NUL-terminated firmware file through Linux.
+    /// # Safety
+    /// `pci` is the live adapter token of the calling owner and the caller is
+    /// in sleepable process context without spinlocks held.
+    pub(crate) unsafe fn request(pci: *mut c_void, name: &[u8]) -> Result<Self, i32> {
+        unsafe { Self::request_with(pci, name, false) }
+    }
+
+    /// As `request`, without the loader's warning for a missing file (an optional file).
+    /// # Safety
+    /// As `request`.
+    pub(crate) unsafe fn request_nowarn(pci: *mut c_void, name: &[u8]) -> Result<Self, i32> {
+        unsafe { Self::request_with(pci, name, true) }
+    }
+
+    unsafe fn request_with(pci: *mut c_void, name: &[u8], nowarn: bool) -> Result<Self, i32> {
+        unsafe {
+            if name.last() != Some(&0) {
+                return Err(-22);
+            }
+            let mut data = core::ptr::null();
+            let mut size = 0;
+            let mut handle = core::ptr::null_mut();
+            let error = if nowarn {
+                nv_rs_firmware_request_nowarn(pci, name.as_ptr(), &mut data, &mut size, &mut handle)
+            } else {
+                nv_rs_firmware_request(pci, name.as_ptr(), &mut data, &mut size, &mut handle)
+            };
+            if error != 0 {
+                return Err(error);
+            }
+            let (Some(handle), Some(data)) = (NonNull::new(handle), NonNull::new(data.cast_mut()))
+            else {
+                if !handle.is_null() {
+                    nv_rs_firmware_release(handle);
+                }
+                return Err(-5);
+            };
+            Ok(Self { handle, data, size })
+        }
+    }
+
+    pub(crate) fn bytes(&self) -> &[u8] {
+        unsafe { core::slice::from_raw_parts(self.data.as_ptr(), self.size) }
+    }
+}
+
+impl Drop for FirmwareBytes {
+    fn drop(&mut self) {
+        unsafe { nv_rs_firmware_release(self.handle.as_ptr()) };
     }
 }
 

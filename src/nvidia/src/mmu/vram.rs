@@ -668,6 +668,53 @@ pub const fn legacy_vram_window(chip: ChipId, vram_bytes: u64) -> (u64, u64, u64
     (cursor, floor, floor.saturating_sub(1))
 }
 
+/// `gp100_vram_reserve` (module parameter): how much of the top of a Tesla P100's VRAM the
+/// signed runtime keeps for itself. 0, the default, is the layout from before the parameter.
+pub const fn gp100_vram_reserve_setting(raw: u32) -> u32 {
+    if raw <= 3 {
+        raw
+    } else {
+        0
+    }
+}
+
+pub const GP100_SMALL_ARENA_BYTES: u64 = 64 * 1024 * 1024;
+pub const GP100_NVIDIA_RESERVED_BYTES: u64 = 0x072c_0000;
+pub const GP100_SHADOW_TOP_BYTES: u64 = 0x0800_0000;
+pub const GP100_SHADOW_TOP_SMALL_BYTES: u64 = 0x0200_0000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Gp100VramLayout {
+    pub arena_floor: u64,
+    pub arena_top: u64,
+    pub shadow: u64,
+    pub reserved: u64,
+}
+
+pub const fn gp100_vram_layout(fb: u64, setting: u32) -> Gp100VramLayout {
+    let (cursor, window_floor, _) = legacy_vram_window(ChipId::Gp100, fb);
+    let top = if fb == 0 { 16 * 1024 * 1024 * 1024 } else { fb };
+    let setting = gp100_vram_reserve_setting(setting);
+    let shadow = top.saturating_sub(if setting >= 2 {
+        GP100_SHADOW_TOP_SMALL_BYTES
+    } else {
+        GP100_SHADOW_TOP_BYTES
+    });
+    let (arena_floor, arena_top) = if setting == 0 {
+        (window_floor, if cursor < shadow { cursor } else { shadow })
+    } else if setting == 3 {
+        (top.saturating_sub(GP100_NVIDIA_RESERVED_BYTES), shadow)
+    } else {
+        (shadow.saturating_sub(GP100_SMALL_ARENA_BYTES), shadow)
+    };
+    Gp100VramLayout {
+        arena_floor,
+        arena_top,
+        shadow,
+        reserved: top.saturating_sub(arena_floor),
+    }
+}
+
 #[test]
 fn ph400_cstatus_decode_matches_r580_cold_post_and_pre_devinit_observation() {
     use crate::gpu::chip_arch::ArchFamily;

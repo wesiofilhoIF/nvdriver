@@ -316,6 +316,12 @@ impl CeMapping {
         }
     }
 
+    pub fn gp100_pcie_present(values: &[u32; PCE_COUNT + GRCE_COUNT]) -> u32 {
+        Self::from_registers_for_arch([0x130, 0, 0], values)
+            .map_or(GP100_PCIE_PRESENT, |mapping| !mapping.stubbed())
+            & GP100_PCIE_PRESENT
+    }
+
     /// `_nv019120rm`: bit i set when LCE i is stubbed.
     pub fn stubbed(&self) -> u32 {
         let mut mask = 0;

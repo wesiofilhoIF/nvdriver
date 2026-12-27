@@ -1169,6 +1169,31 @@ pub fn compose_gp100_into(
     output: &mut [u8],
     composed: &mut Composed,
 ) -> Result<(), Error> {
+    let mut loader = None;
+    compose_gp100_with_loader_into(
+        pack,
+        inputs,
+        true,
+        workspace,
+        scratch,
+        output,
+        composed,
+        &mut loader,
+    )
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub fn compose_gp100_with_loader_into(
+    pack: &Pack<'_>,
+    inputs: &Gp100Inputs,
+    lazy_graphics: bool,
+    workspace: &mut Workspace,
+    scratch: &mut [u8],
+    output: &mut [u8],
+    composed: &mut Composed,
+    pmu_loader_out: &mut Option<Loader>,
+) -> Result<(), Error> {
     if scratch.len() < gp100_scratch_bytes(pack)? {
         return Err(Error::Scratch);
     }
@@ -1178,6 +1203,7 @@ pub fn compose_gp100_into(
         record(pack, GP100_RECORDS.pmu.image)?.header.decoded_size,
         inputs.pmu_hwcfg,
     )?;
+    *pmu_loader_out = Some(pmu_loader);
     let mut fecs = None;
     let mut gpccs = None;
     decode_and_plan(
@@ -1194,6 +1220,7 @@ pub fn compose_gp100_into(
     compose_gp100_clients(
         pack,
         inputs,
+        lazy_graphics,
         pmu_loader,
         [gpccs, fecs],
         workspace,
@@ -1204,9 +1231,11 @@ pub fn compose_gp100_into(
 
 /// The client stage of `compose_gp100_into`, in a stack frame of its own.
 #[inline(never)]
+#[allow(clippy::too_many_arguments)]
 fn compose_gp100_clients(
     pack: &Pack<'_>,
     inputs: &Gp100Inputs,
+    lazy_graphics: bool,
     pmu_loader: Loader,
     [gpccs, fecs]: [&Plan<'_>; 2],
     workspace: &mut Workspace,
@@ -1218,15 +1247,20 @@ fn compose_gp100_clients(
     let pmu_arguments = dmem_bytes(inputs.pmu_hwcfg)
         .checked_sub(gv100::PMU_ARGUMENT_BYTES)
         .ok_or(Error::Layout(pmu_records.layout))?;
+    let graphics = if lazy_graphics {
+        GP100_GRAPHICS
+    } else {
+        GP100_PMU
+    };
     let mut gpccs = Client {
-        entry: Entry::from_plan(gpccs, GP100_GRAPHICS),
+        entry: Entry::from_plan(gpccs, graphics),
         image: Image::Assembled(gpccs),
         dma_context: 0,
         arguments: None,
         required: true,
     };
     let mut fecs = Client {
-        entry: Entry::from_plan(fecs, GP100_GRAPHICS),
+        entry: Entry::from_plan(fecs, graphics),
         image: Image::Assembled(fecs),
         dma_context: 0,
         arguments: None,

@@ -24,7 +24,14 @@ mod dma;
 #[cfg(not(nv_rs_edu_guest))]
 mod gp100_devinit;
 #[cfg(not(nv_rs_edu_guest))]
+mod gp100_events;
+mod gp100_gate;
+#[cfg(not(nv_rs_edu_guest))]
+mod gp100_pmu_i2c;
+#[cfg(not(nv_rs_edu_guest))]
 mod gp100_pmu_reset;
+#[cfg(not(nv_rs_edu_guest))]
+mod gp100_power;
 #[allow(dead_code)]
 mod fault_bar2;
 #[allow(dead_code)]
@@ -68,6 +75,9 @@ mod ga10x_objects;
 mod ga10x_scrub;
 #[cfg(not(nv_rs_edu_guest))]
 mod gp100_signed_gr;
+mod gp100_gr;
+mod gp107_firmware;
+mod gp107_gr;
 #[allow(dead_code)]
 mod gpu;
 #[allow(dead_code)]

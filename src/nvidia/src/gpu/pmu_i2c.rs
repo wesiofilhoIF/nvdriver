@@ -100,6 +100,217 @@ pub fn ina3221_read_board_power_fxp8_8<S: pmu_fbq::Io>(
     })
 }
 
+/// One P100 board power reading over `RM_PMU_UNIT_I2C`: the IDs of the primary sensor, the raw
+/// readings of the two board inputs from the VBIOS topology, and NVIDIA's channel 0 total.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct P100BoardPower {
+    pub mfg_id: u16,
+    pub die_id: u16,
+    pub inputs: [super::gp100_power_sensor::Reading; 2],
+    /// Board power in mW (NVIDIA channel 0: both board inputs plus the 400 mA offset at the
+    /// current-weighted bus voltage); `None` when a bus voltage is not 12 V or the total is
+    /// implausible (`gp100_power_sensor::board_mw`).
+    pub total_mw: Option<u32>,
+}
+
+/// Reads P100 board power through an active LS PMU (`RM_PMU_UNIT_I2C`).
+pub fn p100_read_board_power<S: pmu_fbq::Io>(
+    io: &mut S,
+    transport: &mut Transport,
+    layout: &super::gp100_power_sensor::Layout,
+    speed_khz: u16,
+) -> Result<P100BoardPower, I2cError> {
+    use super::gp100_power_sensor::{
+        board_mw, bus_reg, shunt_reg, Reading, REG_DIE_ID, REG_MFG_ID,
+    };
+    let port = u32::from(layout.port);
+    let primary = layout.sensors[usize::from(layout.board[0].sensor)].addr;
+    let mfg_id = pmu_i2c_read_reg16_be(io, transport, port, primary, REG_MFG_ID, speed_khz)?;
+    let die_id = pmu_i2c_read_reg16_be(io, transport, port, primary, REG_DIE_ID, speed_khz)?;
+    let mut inputs = [Reading::default(); 2];
+    for (k, input) in layout.board.iter().enumerate() {
+        let sensor = layout.sensors[usize::from(input.sensor)];
+        let shunt_raw = pmu_i2c_read_reg16_be(
+            io,
+            transport,
+            port,
+            sensor.addr,
+            shunt_reg(input.input),
+            speed_khz,
+        )?;
+        let bus_raw = pmu_i2c_read_reg16_be(
+            io,
+            transport,
+            port,
+            sensor.addr,
+            bus_reg(input.input),
+            speed_khz,
+        )?;
+        inputs[k] = Reading { shunt_raw, bus_raw };
+    }
+    let total_mw = board_mw(layout, inputs);
+    Ok(P100BoardPower {
+        mfg_id,
+        die_id,
+        inputs,
+        total_mw,
+    })
+}
+
+/// Consecutive sensor-level failures (NACK, bad IDs, implausible reading) before polling stops.
+pub const P100_MAX_SENSOR_FAILURES: u32 = 3;
+
+/// Why [`P100PowerPoller`] stopped (`stop_reason`, `P100Poll::Stopped`).
+pub const P100_STOP_TRANSPORT: u8 = 1;
+pub const P100_STOP_TIMEOUT: u8 = 2;
+pub const P100_STOP_BUS_ERROR: u8 = 3;
+pub const P100_STOP_NO_ACK: u8 = 4;
+pub const P100_STOP_IDENTITY: u8 = 5;
+pub const P100_STOP_IMPLAUSIBLE: u8 = 6;
+
+/// One poll's outcome.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum P100Poll {
+    /// A believable board power reading, mW.
+    Reading(u32),
+    /// A sensor-level failure; the next call may try again.
+    Retry,
+    /// This call stopped polling (`P100_STOP_*`).
+    Stopped(u8),
+    /// Polling had already stopped; nothing was sent.
+    AlreadyStopped,
+}
+
+/// A compact code for logs: 1 invalid port, 2 bus error, 3 no ACK, 4 timeout, 5 bus busy.
+pub const fn i2c_error_code(error: I2cError) -> u32 {
+    match error {
+        I2cError::InvalidPort => 1,
+        I2cError::BusError => 2,
+        I2cError::NoAck => 3,
+        I2cError::Timeout => 4,
+        I2cError::BusBusy => 5,
+        I2cError::InvalidSample => 6,
+    }
+}
+
+/// Stateful P100 board power reader over an active LS PMU `RM_PMU_UNIT_I2C` session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct P100PowerPoller {
+    good: u32,
+    failed: u32,
+    consecutive: u32,
+    last_mw: Option<u32>,
+    last_error: Option<I2cError>,
+    stopped: Option<u8>,
+}
+
+impl Default for P100PowerPoller {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl P100PowerPoller {
+    pub const NEW: Self = Self {
+        good: 0,
+        failed: 0,
+        consecutive: 0,
+        last_mw: None,
+        last_error: None,
+        stopped: None,
+    };
+
+    pub const fn new() -> Self {
+        Self::NEW
+    }
+
+    pub const fn last_mw(&self) -> Option<u32> {
+        self.last_mw
+    }
+
+    pub const fn last_error(&self) -> Option<I2cError> {
+        self.last_error
+    }
+
+    pub const fn stop_reason(&self) -> Option<u8> {
+        self.stopped
+    }
+
+    pub const fn good(&self) -> u32 {
+        self.good
+    }
+
+    pub const fn failed(&self) -> u32 {
+        self.failed
+    }
+
+    pub const fn consecutive(&self) -> u32 {
+        self.consecutive
+    }
+
+    fn sensor_failure(&mut self, reason: u8) -> P100Poll {
+        self.failed = self.failed.saturating_add(1);
+        self.consecutive = self.consecutive.saturating_add(1);
+        if self.consecutive >= P100_MAX_SENSOR_FAILURES {
+            self.stopped = Some(reason);
+            P100Poll::Stopped(reason)
+        } else {
+            P100Poll::Retry
+        }
+    }
+
+    fn stop_now(&mut self, reason: u8) -> P100Poll {
+        self.failed = self.failed.saturating_add(1);
+        self.consecutive = self.consecutive.saturating_add(1);
+        self.stopped = Some(reason);
+        P100Poll::Stopped(reason)
+    }
+
+    pub fn poll<S: pmu_fbq::Io>(
+        &mut self,
+        io: &mut S,
+        transport: &mut Transport,
+        layout: &super::gp100_power_sensor::Layout,
+        speed_khz: u16,
+    ) -> P100Poll {
+        use super::gp100_power_sensor::{DIE_ID_INA3221, MFG_ID_TI};
+        if self.stopped.is_some() {
+            return P100Poll::AlreadyStopped;
+        }
+        self.last_error = None;
+        if transport.has_failed() {
+            return self.stop_now(P100_STOP_TRANSPORT);
+        }
+        match p100_read_board_power(io, transport, layout, speed_khz) {
+            Ok(reading) => {
+                if reading.mfg_id != MFG_ID_TI || reading.die_id != DIE_ID_INA3221 {
+                    return self.sensor_failure(P100_STOP_IDENTITY);
+                }
+                match reading.total_mw {
+                    Some(mw) => {
+                        self.good = self.good.saturating_add(1);
+                        self.consecutive = 0;
+                        self.last_mw = Some(mw);
+                        P100Poll::Reading(mw)
+                    }
+                    None => self.sensor_failure(P100_STOP_IMPLAUSIBLE),
+                }
+            }
+            Err(error) => {
+                self.last_error = Some(error);
+                match error {
+                    I2cError::NoAck => self.sensor_failure(P100_STOP_NO_ACK),
+                    I2cError::InvalidSample => self.sensor_failure(P100_STOP_IMPLAUSIBLE),
+                    I2cError::Timeout => self.stop_now(P100_STOP_TIMEOUT),
+                    I2cError::BusError | I2cError::InvalidPort | I2cError::BusBusy => {
+                        self.stop_now(P100_STOP_BUS_ERROR)
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Size carved from the unused top `[vram_bytes - 48 MiB .. vram_bytes)` band for GP104/GP106 LS PMU I2C.
 pub const CARVE_BYTES: u64 = 0x40_0000;
 pub const WPR_BYTES: u64 = 0x0a_0000;

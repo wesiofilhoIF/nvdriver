@@ -15329,6 +15329,15 @@ static void nv_rs_rmapi_node_gpu_remove_dev(u32 domain, u8 bus, u8 slot, struct 
     if (stop_err == 0)
         nv_rs_rmapi_hbm_slot_reclaim(nv_rs_rmapi_state, remove_gpu_id);
     mutex_unlock(&nv_rs_rmapi_lock);
+    /* The signed Pascal runtime (GP107, GP100): stop bus mastering once the worker is gone.
+     * If firmware stays quarantined and bus mastering could not be stopped, pci_driver.c's
+     * nv_rs_rmapi_defer_pci_dma_unmap() defers unmapping the retained DMA backing. */
+    if (owner && nv_rs_gpu_owner_is_gp107(owner)) {
+        bool retired = nv_rs_gpu_owner_gp107_runtime_retired(owner);
+        bool dma_quiesced = nv_rs_gpu_owner_quiesce_retained_dma(owner);
+        if (dev && !retired && !dma_quiesced)
+            dev_err(dev, "nvidia_rs: retaining DMA backing until reboot\n");
+    }
     if (dev) {
 #ifndef NV_RS_PCI_TEST_EDU
         if (!pdev)

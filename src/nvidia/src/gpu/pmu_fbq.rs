@@ -746,6 +746,13 @@ pub struct Transport {
     /// When set, a wait pass that sees the PMU interrupt runs the class's
     /// interrupt service with this gate.
     pub interrupt_entry: Option<pmu_irq_service::Gate>,
+    /// Set only by `execute_short_reply` for its request: control flag 2
+    /// is accepted.
+    short_allowed: bool,
+    /// The 16-byte reply header of the last reply that carried flag 2
+    /// (`short_received` set by `receive`; cleared at each request).
+    pub short_reply: [u8; 0x10],
+    short_received: bool,
     /// True when the most recent `execute*` call completed the queue-head
     /// doorbell store (`queue.head()`), false when it returned before the store.
     last_execute_published: bool,
@@ -756,6 +763,9 @@ pub struct Transport {
     execute_irregular: bool,
     /// Private authoritative GV100 fan cooling record bound to this transport.
     fan_cooling: TransportFanCooling,
+    /// Set by `stop_after_lost_reply`: a published command whose reply did
+    /// not arrive also fails the transport.
+    lost_reply_fails: bool,
     /// True while inside `Transport::poll` (memory, queue, reply, and public
     /// `wait` passes, including the post-expiry pass), restored on every exit
     /// so `receive` retains a corrupt late frame for a cancelled mutating
@@ -798,9 +808,13 @@ impl Default for Transport {
             rejected_messages: 0,
             detach_pending: false,
             interrupt_entry: None,
+            short_allowed: false,
+            short_reply: [0; 0x10],
+            short_received: false,
             last_execute_published: false,
             execute_irregular: false,
             fan_cooling: TransportFanCooling::default(),
+            lost_reply_fails: core::hint::black_box(false),
             in_poll: false,
         }
     }
@@ -813,12 +827,23 @@ impl Transport {
         self.command_heads = [GP10X_HPQ_HEAD, GP10X_LPQ_HEAD];
     }
 
+    /// From here on a published command whose reply does not arrive also fails the transport.
+    pub fn stop_after_lost_reply(&mut self) {
+        self.lost_reply_fails = true;
+    }
+
     /// Pascal (GP10x) framebuffer queues use `0x10_a4a0` / `0x10_a4a4` command heads.
     #[inline(always)]
     pub fn for_pascal() -> Self {
         let mut t = Self::default();
         t.set_pascal_command_heads();
         t
+    }
+
+    /// Alias kept for GP107/GP100 PMU RTOS callers ported from PR #2277.
+    #[inline(always)]
+    pub fn for_gp107() -> Self {
+        Self::for_pascal()
     }
 }
 
@@ -1317,7 +1342,7 @@ impl Transport {
                 reply_copy: ReplyCopy::None,
                 ..pending
             });
-            let copied = Self::copy_reply(io, &pending, flags, reply);
+            let copied = self.copy_reply(io, &pending, flags, reply);
             if let (Ok(reply_copy), Some(active)) = (copied, self.pending.as_mut()) {
                 active.reply_copy = reply_copy;
             }
@@ -1338,6 +1363,7 @@ impl Transport {
     /// The reply of `pending`, which the PMU wrote over the request in the
     /// command element.
     fn copy_reply<S: Io>(
+        &mut self,
         io: &mut S,
         pending: &Pending,
         flags: u8,
@@ -1348,8 +1374,9 @@ impl Transport {
         // With flags bit 1 the original copies 0x10 bytes into a buffer
         // of its own: the caller's request keeps what was posted.
         if flags & 2 != 0 {
-            let mut short = [0u8; 0x10];
-            io.surface_read(source, &mut short)?;
+            let short = &mut self.short_reply;
+            io.surface_read(source, short)?;
+            self.short_received = true;
             Ok(ReplyCopy::PrivateShort)
         } else {
             // A caller's buffer shorter than the pending request is a
@@ -1670,9 +1697,11 @@ impl Transport {
         request[4] = STATUS_PRESET;
         match request[0] & 3 {
             0 => {}
+            2 if self.short_allowed => {}
             1 => return Ok(NO_CALLBACK),
             _ => return Err(NOT_SUPPORTED),
         }
+        self.short_received = false;
         let Some(sequence) = self.next_sequence() else {
             return Ok(NO_MEMORY);
         };
@@ -1754,13 +1783,19 @@ impl Transport {
             *reply_copy = pending.reply_copy;
             if !pending.done {
                 self.cancel_published(pending);
+                self.failed |= self.lost_reply_fails;
             }
         }
         let status = waited?;
         if status != NvStatus::OK {
             return Ok(status);
         }
-        Ok(match firmware_status(request[5]) {
+        let byte = if request[0] & 3 == 2 && self.short_received {
+            self.short_reply[5]
+        } else {
+            request[5]
+        };
+        Ok(match firmware_status(byte) {
             NvStatus(0x2a) => NOT_SUPPORTED,
             status => status,
         })
@@ -1904,6 +1939,43 @@ impl Transport {
         if let Some(surface) = pending.fixed_surface {
             self.set_fixed_surface_owner(surface, pending.sequence);
         }
+    }
+
+    /// A request with control flag 2 (`request[0] & 3 == 2`), where the firmware answers with
+    /// its 16-byte reply header only (`short_reply`).
+    pub fn execute_short_reply<S: Io>(
+        &mut self,
+        io: &mut S,
+        queue: Queue,
+        request: &mut [u8],
+        scratch_bytes: usize,
+    ) -> Result<NvStatus, NvStatus> {
+        self.last_execute_published = false;
+        if request.len() < 0x10 || request[0] & 3 != 2 {
+            return Err(NvStatus::INVALID_ARGUMENT);
+        }
+        self.short_allowed = true;
+        let result = self.execute_with_scratch(io, queue, request, scratch_bytes);
+        self.short_allowed = false;
+        result
+    }
+
+    /// Record WPR ownership only after the PMU acknowledges the region command.
+    pub fn register_region<S: Io>(
+        &mut self,
+        io: &mut S,
+        region: (u32, u32),
+    ) -> Result<NvStatus, NvStatus> {
+        if self.region_sent {
+            return Ok(NvStatus::OK);
+        }
+        if !self.ready {
+            return Err(NOT_READY);
+        }
+        let mut request = region_request(region.0, region.1);
+        let status = self.execute(io, &mut request)?;
+        self.region_sent = status == NvStatus::OK;
+        Ok(status)
     }
 
     /// _nv043191rm -> _nv016743rm for a GPU without SEC2-managed bootstrap:

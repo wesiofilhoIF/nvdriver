@@ -139,6 +139,14 @@ pub const fn monotonic_ms(ns: u64) -> u32 {
     (ns / 1_000_000) as u32
 }
 
+pub fn sensor_celsius(raw: u32) -> Option<u32> {
+    if (raw >> 20) == 0xbad || raw == u32::MAX {
+        return None;
+    }
+    let c = raw & 0x1ff;
+    (1..=125).contains(&c).then_some(c)
+}
+
 impl HwmonSample {
     /// Builds a field-masked snapshot containing ONLY measurements that actually
     /// arrived from a live poll. Unavailable (`None`) fields keep their `valid_mask`

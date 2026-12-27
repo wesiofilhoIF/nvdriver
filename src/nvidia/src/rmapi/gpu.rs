@@ -3144,6 +3144,16 @@ pub struct GpuFacts {
     /// found, which keeps the other InfoROM answers. The object lives in a per-GPU static of the
     /// kernel crate; the facts only hold the reference.
     pub gp100_inforom: Option<&'static crate::gpu::gp100_inforom::Gp100InfoRom>,
+    /// GP100: true while the PMU clock plan is active on this card (`nvidia-smi -ac`/`-rac`).
+    pub gp100_plan: bool,
+    /// GP100: true only while the PMU clock plan is actively holding a rung.
+    pub gp100_plan_held: bool,
+    /// GP100: application clock requested via vpstate controls (`0x2080e0a6`/`0x2080e086`).
+    pub gp100_app_clock: crate::gpu::gp100_app_clock::AppClock,
+    /// GP100: compute client start counter for `gp100_idle_wake_alloc`.
+    pub gp100_client_starts: u32,
+    /// GP100 (`gp100_util`): last 72 s of PMU idle-counter utilization (`0x20802096`).
+    pub gp100_util: crate::gpu::gp100_util::Ring,
     /// Live VBIOS revision from PROM BIT `'B'` (`BIOSDATA`) token (e.g. `0x8800_8000` + `0x01`).
     pub bios_version: u32,
     pub bios_oem_version: u8,
@@ -3597,6 +3607,11 @@ impl GpuFacts {
             uuid: [0; 16],
             gpu_name: [0; 64],
             gp100_inforom: None,
+            gp100_plan: false,
+            gp100_plan_held: false,
+            gp100_app_clock: crate::gpu::gp100_app_clock::AppClock::DEFAULT,
+            gp100_client_starts: 0,
+            gp100_util: crate::gpu::gp100_util::Ring::NEW,
             bios_version: 0x8800_4300,
             bios_oem_version: 0x03,
             bios_version_read: false,
@@ -16665,9 +16680,17 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 if gpu.maxwell_pascal_chip().is_some() || (gpu.is_gv100() && gpu.is_physical()) =>
             {
                 if method.id == ctrl_ext6::CMD_PERF20_2096 {
-                    match self.gpus.util_log(entry.gpu_id) {
-                        Some(log) => log.reply(params),
-                        None => status::INVALID_STATE,
+                    if gpu.is_gp100() && !gpu.gp100_util.is_empty() {
+                        if crate::gpu::gp100_util::gpumon_samples(&gpu.gp100_util, params) {
+                            status::OK
+                        } else {
+                            status::INVALID_PARAM_STRUCT
+                        }
+                    } else {
+                        match self.gpus.util_log(entry.gpu_id) {
+                            Some(log) => log.reply(params),
+                            None => status::INVALID_STATE,
+                        }
                     }
                 } else {
                     // The domain and rate of 0x20809064.
@@ -16854,6 +16877,35 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             }
             CMD_PERF_VPSTATES_GET_INFO if gpu.is_gp100() => {
                 crate::rmapi::nvml_ctrl::perf_vpstates_info_gp100(params)
+            }
+            CMD_PERF_VPSTATES_GET_CONTROL if is_gp100_recorded_board(gpu) && gpu.gp100_plan => {
+                let requested = gpu.gp100_app_clock.requested_mhz2;
+                if crate::gpu::gp100_app_clock::vpstates_control(params, requested) {
+                    status::OK
+                } else {
+                    status::INVALID_PARAM_STRUCT
+                }
+            }
+            ctrl_ext2::CMD_PERF_E0_E0A6 if is_gp100_recorded_board(gpu) && gpu.gp100_plan => {
+                match crate::gpu::gp100_app_clock::read_set(params) {
+                    Ok(mhz2) => {
+                        gpu.gp100_app_clock.requested_mhz2 = mhz2;
+                        status::OK
+                    }
+                    Err(crate::gpu::gp100_app_clock::SetRefused::Short) => {
+                        status::INVALID_PARAM_STRUCT
+                    }
+                    Err(_) => status::INVALID_ARGUMENT,
+                }
+            }
+            ctrl_ext2::CMD_PERF_E0_E086 if is_gp100_recorded_board(gpu) && gpu.gp100_plan => {
+                match crate::gpu::gp100_app_clock::read_enable(params) {
+                    Some(enabled) => {
+                        gpu.gp100_app_clock.enabled = enabled;
+                        status::OK
+                    }
+                    None => status::INVALID_PARAM_STRUCT,
+                }
             }
             CMD_PERF_VPSTATES_GET_CONTROL if gpu.is_gp100() => {
                 crate::rmapi::nvml_ctrl::perf_vpstates_control_gp100(params)
@@ -17045,6 +17097,21 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     gpu.props.cuda_limit_refs = gpu.props.cuda_limit_refs.saturating_add(1);
                 }
                 status::OK
+            }
+            CMD_PERF_BOOST
+                if entry.kind == Kind::Subdevice && self.engine.uses_gp107_ramfc(entry.gpu_id) =>
+            {
+                if params.len() != 8 {
+                    return status::INVALID_PARAM_STRUCT;
+                }
+                self.engine.gp107_cuda_boost(
+                    entry.gpu_id,
+                    object.client,
+                    object.handle,
+                    get(params, 0),
+                    get(params, 4),
+                    false,
+                )
             }
             // 0x2080200a `_nv058209rm` -> `_nv042113rm` -> `_nv058095rm` (8 B).
             CMD_PERF_BOOST => perf_boost(params),
@@ -18030,6 +18097,17 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     .unwrap_or_else(|| gr_global_sm_order_for_arch(gpu.arch(), fs, params)),
                 None => status::NOT_SUPPORTED,
             },
+            CMD_GR_SET_CTXSW_PREEMPTION_MODE
+                if entry.kind == Kind::Subdevice
+                    && self.engine.uses_pascal_runtime_ramfc(entry.gpu_id) =>
+            {
+                self.classes.channels.set_gp107_compute_preemption(
+                    &mut *self.engine,
+                    entry.gpu_id,
+                    object.client,
+                    params,
+                )
+            }
             CMD_GR_SET_CTXSW_PREEMPTION_MODE => {
                 let compute_mode = get(params, 12);
                 if compute_mode > 2 {

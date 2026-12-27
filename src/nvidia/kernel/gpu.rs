@@ -366,6 +366,9 @@ pub struct KernelGpu {
     // Retained stock GP100 HBMPLL coefficient (0 = no pending restore) so a failed
     // shutdown restore or unverified tune cannot drop the factory baseline across opens.
     gp100_hbm_baseline: AtomicU32,
+    // GP100 runtime fallback reasons already warned about on this bind
+    // (`nv_rs_core::gpu::gp100_fallback::Fallback::bit`).
+    gp100_fallback_warned: AtomicU32,
     // Monotonic owner generation & verified 128-bit silicon fuse UUID for GV100
     // cross-rebind P0/VOLT recovery authority.
     gv100_owner_gen: u64,
@@ -864,6 +867,17 @@ impl GpuLease {
             }
         }
     }
+    /// Marks `bit` (a GP100 runtime fallback reason) as warned on this bind; true the first
+    /// time only, so each reason logs one warning per device and bind.
+    pub(crate) fn first_gp100_fallback_warning(&self, bit: u32) -> bool {
+        unsafe {
+            ((*self.raw.as_ptr())
+                .gp100_fallback_warned
+                .fetch_or(bit, Ordering::AcqRel)
+                & bit)
+                == 0
+        }
+    }
     /// Clears the retained GP100 HBMPLL baseline once hardware restore has been verified.
     pub(crate) fn clear_gp100_hbm_baseline(&self) {
         unsafe {
@@ -1152,6 +1166,9 @@ impl Drop for PowerReference {
 }
 
 impl LockedGpuRegisters {
+    pub(crate) fn lease(&self) -> Result<GpuLease, i32> {
+        self.registers.gpu.try_clone()
+    }
     /// Execute a sleepable adapter operation under a temporary PCI runtime
     /// power reference. The reference is always released before unlocking.
     /// # Safety
@@ -1969,6 +1986,7 @@ impl KernelGpu {
                 pci_dsn: 0,
                 software: UnsafeCell::new(None),
                 gp100_hbm_baseline: AtomicU32::new(0),
+                gp100_fallback_warned: AtomicU32::new(0),
                 gv100_owner_gen: NEXT_GV100_OWNER_GEN.fetch_add(1, Ordering::Relaxed),
                 gv100_silicon_uuid: Cell::new(None),
                 gv100_slot_owned: Cell::new(false),
@@ -2159,6 +2177,10 @@ impl KernelGpu {
             ptr::write(
                 ptr::addr_of_mut!((*storage).gp100_hbm_baseline),
                 self.gp100_hbm_baseline,
+            );
+            ptr::write(
+                ptr::addr_of_mut!((*storage).gp100_fallback_warned),
+                self.gp100_fallback_warned,
             );
             ptr::write(
                 ptr::addr_of_mut!((*storage).gv100_owner_gen),
@@ -3929,10 +3951,20 @@ pub unsafe extern "C" fn nv_rs_gpu_pm_resume_fail(storage: *mut KernelGpu) {
 /// count: the guard holds the operation lock, and `nv_rs_gpu_pm_verify_alive` would wait for
 /// it before the suspend stops the worker. A GV100 that was opened therefore stays in D0.
 #[inline]
-const fn effective_runtime_suspend_refs(refs: u32, worker_parked: bool) -> Result<u32, i32> {
+const fn effective_runtime_suspend_refs(
+    refs: u32,
+    worker_parked: bool,
+    active_acr_lease: bool,
+) -> Result<u32, i32> {
     match refs {
         0 => Err(-22),
-        2.. if worker_parked => Ok(refs - 1),
+        2.. if worker_parked => {
+            if active_acr_lease {
+                Ok(refs)
+            } else {
+                Ok(refs - 1)
+            }
+        }
         _ => Ok(refs),
     }
 }
@@ -3962,7 +3994,12 @@ pub unsafe extern "C" fn nv_rs_gpu_pm_runtime_suspend(
         // After the references: a retiring worker clears the flag before it drops its lease, so
         // a set flag means that `state` counts that lease.
         let parked = (*worker_parked).load(Ordering::Acquire);
-        let effective_refs = match effective_runtime_suspend_refs(state & REFERENCES, parked) {
+        #[cfg(not(nv_rs_edu_guest))]
+        let active_acr_lease = crate::gp107_firmware::firmware_reserved((*storage).pci.as_ptr());
+        #[cfg(nv_rs_edu_guest)]
+        let active_acr_lease = false;
+        let effective_refs =
+            match effective_runtime_suspend_refs(state & REFERENCES, parked, active_acr_lease) {
             Ok(refs) => refs,
             Err(errno) => return errno,
         };
@@ -5239,25 +5276,30 @@ mod pm_tests {
     #[test]
     fn runtime_suspend_accounts_for_parked_worker_internal_lease() {
         let pm = PmState::new();
-        let suspend = |refs, runtime_was_active, worker_parked| {
-            effective_runtime_suspend_refs(refs, worker_parked)
+        let suspend = |refs, runtime_was_active, worker_parked, active_acr_lease| {
+            effective_runtime_suspend_refs(refs, worker_parked, active_acr_lease)
                 .and_then(|refs| pm.runtime_suspend(refs, runtime_was_active))
         };
         // No reference at all is an accounting error, with or without a parked worker.
-        assert_eq!(suspend(0, true, true), Err(-22));
-        assert_eq!(suspend(0, false, false), Err(-22));
+        assert_eq!(suspend(0, true, true, false), Err(-22));
+        assert_eq!(suspend(0, false, false, false), Err(-22));
         // The owner's own reference is never discounted.
-        assert_eq!(effective_runtime_suspend_refs(1, true), Ok(1));
+        assert_eq!(effective_runtime_suspend_refs(1, true, false), Ok(1));
         // Without a runtime worker, refs == 2 means an external lease -> -EAGAIN (-11).
-        assert_eq!(suspend(2, false, false), Err(-11));
+        assert_eq!(suspend(2, false, false, false), Err(-11));
         // A worker that starts, or stopped and is not joined yet, holds no lease to discount:
         // the second reference is an external lease.
-        assert_eq!(suspend(2, true, false), Err(-11));
+        assert_eq!(suspend(2, true, false, false), Err(-11));
         // Owner (1) + parked worker (1) + live external lease, or the register guard that the
         // GV100 worker parks with (1) = refs 3 -> -EAGAIN (-11).
-        assert_eq!(suspend(3, true, true), Err(-11));
+        assert_eq!(suspend(3, true, true, false), Err(-11));
+        // Active signed Pascal ACR lease stays in D0 while parked.
+        assert_eq!(suspend(2, true, true, true), Err(-11));
         // Owner (1) + parked runtime worker internal GpuLease (1) = refs 2 -> Perform.
-        assert_eq!(suspend(2, true, true), Ok(RuntimeSuspendDecision::Perform));
+        assert_eq!(
+            suspend(2, true, true, false),
+            Ok(RuntimeSuspendDecision::Perform)
+        );
         assert_eq!(
             pm.runtime_resume(),
             RuntimeResumeDecision::Perform {

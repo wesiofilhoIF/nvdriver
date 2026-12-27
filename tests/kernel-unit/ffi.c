@@ -2174,6 +2174,97 @@ void nv_rs_runtime_gr_reset_complete(void *, int) { abort(); }
 void nv_rs_runtime_hshub_complete(void *, int) { abort(); }
 u32 nv_rs_os_context(void) { return 0; }
 void nv_rs_os_busy_ms(u32 ms) { (void)ms; }
+void nv_rs_gp100_power_limit_log(u32 gpu_id, u32 limit_mw) { (void)gpu_id; (void)limit_mw; }
+void nv_rs_gp100_pwr_log(void *pci, u32 k, u32 a, u32 b, u32 c, u32 d, u32 e, u32 f)
+{
+    (void)pci; (void)k; (void)a; (void)b; (void)c; (void)d; (void)e; (void)f;
+}
+void nv_rs_gp100_pmgr_log(void *pci, u32 k, u32 a, u32 b, u32 c)
+{
+    (void)pci; (void)k; (void)a; (void)b; (void)c;
+}
+void nv_rs_gp100_pmu_i2c_log(void *pci, u32 k, u32 a, u32 b, u32 c)
+{
+    (void)pci; (void)k; (void)a; (void)b; (void)c;
+}
+void nv_rs_gp100_cap_log(void *pci, u32 k, u32 a, u32 b, u32 c)
+{
+    (void)pci; (void)k; (void)a; (void)b; (void)c;
+}
+void nv_rs_gp100_plan_log(void *pci, u32 reason, u32 a, u32 b)
+{
+    (void)pci; (void)reason; (void)a; (void)b;
+}
+void nv_rs_gp100_runtime_fallback_log(void *pci, u32 r, u32 a, u32 b, u32 c, const char *n)
+{
+    (void)pci; (void)r; (void)a; (void)b; (void)c; (void)n;
+}
+void nv_rs_gp100_clock_fail_log(void *pci, u32 ev, u32 a, u32 b, u32 c)
+{
+    (void)pci; (void)ev; (void)a; (void)b; (void)c;
+}
+void nv_rs_runtime_set_clock_available(void *pci, bool avail) { (void)pci; (void)avail; }
+bool nv_rs_runtime_clock_tick_due(void *pci) { (void)pci; return false; }
+bool nv_rs_runtime_get_clock_request(void *pci, u32 *args) { (void)pci; (void)args; return false; }
+void nv_rs_runtime_complete_clock_request(void *pci, u32 status) { (void)pci; (void)status; }
+void nv_rs_runtime_set_park_ms(void *pci, unsigned int ms) { (void)pci; (void)ms; }
+void nv_rs_runtime_refuse_parked_requests(void *pci) { (void)pci; }
+bool nv_rs_runtime_is_current(void *pci) { (void)pci; return false; }
+int nv_rs_firmware_probe(void *pci, const uint8_t *name) { (void)pci; (void)name; return -ENOENT; }
+int nv_rs_firmware_request_nowarn(void *pci, const uint8_t *name, const uint8_t **data, size_t *size, void **handle)
+{
+    return nv_rs_firmware_request(pci, name, data, size, handle);
+}
+bool nv_rs_gp107_pmu_runtime_clock_control(void) { return false; }
+unsigned int nv_rs_gp100_gating(void) { return 0; }
+unsigned int nv_rs_gp100_events(void) { return 0; }
+unsigned int nv_rs_gp100_pmu_rtos(void) { return 0; }
+unsigned int nv_rs_gp100_pmu_query(void) { return 0; }
+unsigned int nv_rs_gp100_pmu_step(void) { return 0; }
+unsigned int nv_rs_gp100_pmu_point(void) { return 0; }
+unsigned int nv_rs_gp100_pmu_hold_s(void) { return 0; }
+unsigned int nv_rs_gp100_pmu_idle_s(void) { return 0; }
+unsigned int nv_rs_gp100_idle_wake_alloc(void) { return 0; }
+unsigned int nv_rs_gp100_pwr_sensor(void) { return 0; }
+unsigned int nv_rs_gp100_pmgr(void) { return 0; }
+unsigned int nv_rs_gp100_pmu_i2c(void) { return 0; }
+unsigned int nv_rs_gp100_pwr_cap(void) { return 0; }
+unsigned int nv_rs_gp100_util(void) { return 0; }
+unsigned int nv_rs_gp100_thermal_c(void) { return 0; }
+unsigned int nv_rs_gp100_park_lock(void) { return 0; }
+unsigned int nv_rs_gp100_pmu_margin(void) { return 0; }
+unsigned int nv_rs_gp100_pmu_perf(void) { return 0; }
+unsigned int nv_rs_gp100_pmu_plan_top(void) { return 0; }
+unsigned int nv_rs_gp100_pmu_ladder(void) { return 0; }
+unsigned int nv_rs_gp100_pmu_sample(void) { return 0; }
+unsigned int nv_rs_gp100_pmu_ctrl(void) { return 0; }
+unsigned int nv_rs_gp100_pmu_hub(void) { return 0; }
+unsigned int nv_rs_gp100_pmu_guard_test(void) { return 0; }
+unsigned int nv_rs_gp100_pmu_guard_test_rail(void) { return 0; }
+unsigned int nv_rs_gp100_pmu_guard_idle_ms(void) { return 0; }
+unsigned int nv_rs_gp100_pmu_pwm_cap(void) { return 0; }
+unsigned int nv_rs_gp100_pmu_vid_floor(void) { return 0; }
+void *nv_rs_rom_buffer_alloc(size_t bytes)
+{
+    if (!bytes || bytes > 0xffffffffULL)
+        return NULL;
+    return calloc(1, bytes);
+}
+void nv_rs_rom_buffer_free(void *buffer) { free(buffer); }
+void nv_rs_copy_owned(void *destination, const void *source, size_t bytes)
+{
+    if (bytes)
+        memcpy(destination, source, bytes);
+}
+void nv_rs_gp100_limit_log(void *pci, u32 event, u32 a, u32 b, u32 c)
+{
+    (void)pci; (void)event; (void)a; (void)b; (void)c;
+}
+void nv_rs_gp100_plan_default_log(void *pci, u32 reason, u32 a, u32 b)
+{
+    (void)pci; (void)reason; (void)a; (void)b;
+}
+u32 nv_rs_pci_ids(void *pci) { (void)pci; return 0; }
 u32 nv_rs_registry_msi_options(const char **global, const char **per_device)
 {
     if (global)
@@ -2229,4 +2320,23 @@ void nv_rs_irq_msix_boot_timeout(void *pci, uint8_t progress)
 {
     (void)pci;
     (void)progress;
+}
+void *nv_rs_nano_payload_alloc(size_t bytes) { return bytes ? calloc(1, bytes) : NULL; }
+void nv_rs_nano_payload_free(void *payload) { free(payload); }
+int nv_rs_nano_create(void (*callback)(void *), void *payload, void **out)
+{
+    (void)callback; (void)payload;
+    if (out)
+        *out = NULL;
+    return -95;
+}
+int nv_rs_nano_start(void *owner, u64 ns)
+{
+    (void)owner; (void)ns;
+    return -95;
+}
+int nv_rs_nano_destroy(void *owner)
+{
+    (void)owner;
+    return 0;
 }
