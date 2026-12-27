@@ -124,3 +124,38 @@ fn allocate_pins_the_documented_idle_state_and_consumes_the_synthetic_wpr() {
     let _ = unsafe { fixture_pci_close(token) };
     let _ = unsafe { fixture_pci_close(token2) };
 }
+
+/// A real production call, not a model: `Rtos::abort_hold_no_io`
+/// (gp100_pmu.rs:5519-5530), the documented zero-register-I/O floor for ending a
+/// hold. Fault injection here is state-level - fields of the allocated Rtos -
+/// which is exactly what this primitive consumes (no Aperture, no transport, no
+/// guard involved on its paths). What it proves: calling it while NOT holding is
+/// a verified no-op, and an injected active hold ends cleanly in software only
+/// (holding/ctrl_on cleared, safety fault latched through the existing
+/// latch_safety_fault path). It proves NOTHING about rails, clocks or
+/// temperature - those paths need register IO and firmware this harness does not
+/// model, and latch/gating is never thermal protection.
+#[test]
+fn abort_hold_no_io_ends_an_injected_hold_in_software_only() {
+    let token = unsafe { fixture_pci_create() };
+    assert!(!token.is_null());
+    let mut storage = match RtosStorage::allocate(token, &synthetic_wpr_image(0x5e00), 0x4000_0000) {
+        Ok(storage) => storage,
+        Err(error) => panic!("allocation failed: {error}"),
+    };
+    let rtos = storage.get();
+    // Freshly allocated: not holding, no fault. The entry gate returns without effect.
+    assert!(!rtos.holding && !rtos.safety_fault);
+    rtos.abort_hold_no_io();
+    assert!(!rtos.holding && !rtos.safety_fault);
+    // Injected active hold (state-level injection): the software-only ending runs.
+    // rung_mhz bounds its lookup (:4218-4224), so a rung with no fixture ladder
+    // table resolves to 0 MHz safely.
+    rtos.holding = true;
+    rtos.rung = 3;
+    rtos.abort_hold_no_io();
+    assert!(!rtos.holding && !rtos.ctrl_on);
+    assert!(rtos.safety_fault, "finish_aborted_hold latches the safety fault");
+    drop(storage);
+    let _ = unsafe { fixture_pci_close(token) };
+}
