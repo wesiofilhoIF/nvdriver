@@ -92,8 +92,6 @@ unsafe extern "C" {
     #[cfg(all(not(test), not(nv_rs_edu_guest)))]
     fn nv_rs_hwmon_invalidate_volt(gpu_id: u32);
     fn nv_rs_rmapi_set_power_cap_mw(gpu_id: u32, power_cap_mw: u32);
-    #[cfg(not(nv_rs_edu_guest))]
-    fn nv_rs_gp100_pwr_cap() -> u32;
     #[cfg(not(any(test, feature = "host")))]
     fn nv_rs_rmapi_set_laptop_tgp_status(
         gpu_id: u32,
@@ -7671,14 +7669,15 @@ pub(crate) unsafe fn gp100_plan_state(
     pci: *mut core::ffi::c_void,
     plan: bool,
     held: Option<[u32; 4]>,
+    power_cap_on: bool,
 ) {
     unsafe {
         let Some(facts) = facts_of(pci) else {
             return;
         };
         facts.gp100_plan = plan;
-        facts.gp100_pwr_cap_on = plan && nv_rs_gp100_pwr_cap() != 0;
         facts.gp100_plan_held = held.is_some();
+        facts.gp100_pwr_cap_on = plan && held.is_some() && power_cap_on;
         let [gpc, xbar, sys] = nv_rs_core::gpu::gp100_clock_domains::shown_clocks(held);
         facts.live_gpc_khz = gpc;
         facts.live_xbar_khz = xbar;
@@ -20537,7 +20536,7 @@ mod gp100_safety_fault_tests {
         // Runtime deactivation (e.g. suspend/resume) clears active plan hold state but
         // preserves `gp100_safety_fault` until device removal / module reload / reboot.
         // SAFETY: `pci` is a live fixture handle and `test_node` holds the test `Node`.
-        unsafe { super::gp100_plan_state(pci, true, Some([1_000_000; 4])) };
+        unsafe { super::gp100_plan_state(pci, true, Some([1_000_000; 4]), false) };
         // SAFETY: exclusive test access to `test_node`.
         let facts = unsafe { (*test_node.node).gpus.facts_mut(gpu_id) }.unwrap();
         super::clear_runtime_facts(facts, false);

@@ -2882,7 +2882,12 @@ fn park_legacy_runtime(
                         if let Some(taken) = park_node_lock(wait, &mut stats) {
                             hold.set_client_starts(crate::rmapi_node::gp100_client_starts(pci));
                             if hold.poll(crate::rmapi_node::gp100_clock_limit(pci)) {
-                                crate::rmapi_node::gp100_plan_state(pci, true, hold.held_clocks());
+                                crate::rmapi_node::gp100_plan_state(
+                                    pci,
+                                    true,
+                                    hold.held_clocks(),
+                                    hold.power_cap_active(),
+                                );
                             }
                             if hold.safety_fault() && !safety_fault_published {
                                 // SAFETY: `taken` holds the RM API node lock and `pci` is live.
@@ -2920,7 +2925,12 @@ fn park_legacy_runtime(
                             && !safety_fault_published
                             && hold.safety_fault()
                         {
-                            crate::rmapi_node::gp100_plan_state(pci, true, hold.held_clocks());
+                            crate::rmapi_node::gp100_plan_state(
+                                pci,
+                                true,
+                                hold.held_clocks(),
+                                hold.power_cap_active(),
+                            );
                             // SAFETY: `taken_lock` holds the RM API node lock and `pci` is live.
                             crate::rmapi_node::gp100_set_safety_fault(pci, true);
                             safety_fault_published = true;
@@ -3012,7 +3022,12 @@ fn park_legacy_runtime(
                             hold.set_client_starts(crate::rmapi_node::gp100_client_starts(pci));
                             hold.tick(crate::rmapi_node::gp100_clock_limit(pci));
                         }
-                        crate::rmapi_node::gp100_plan_state(pci, true, hold.held_clocks());
+                        crate::rmapi_node::gp100_plan_state(
+                            pci,
+                            true,
+                            hold.held_clocks(),
+                            hold.power_cap_active(),
+                        );
                         if hold.safety_fault() && !safety_fault_published {
                             // SAFETY: `taken` holds the RM API node lock and `pci` is live.
                             crate::rmapi_node::gp100_set_safety_fault(pci, true);
@@ -3088,6 +3103,9 @@ fn serve_gp107_runtime(
         // node lock once for both initial plan state and any latched safety fault so removal
         // under `nv_rs_rmapi_node_lock` cannot race `GpuFacts`.
         let held = hold.as_deref().filter(|hold| hold.holding()).map(|hold| hold.held_clocks());
+        let pwr_cap_on = hold
+            .as_deref()
+            .is_some_and(crate::gp107_firmware::Gp100Hold::power_cap_active);
         let safety_fault = hold
             .as_deref()
             .is_some_and(crate::gp107_firmware::Gp100Hold::safety_fault);
@@ -3095,7 +3113,7 @@ fn serve_gp107_runtime(
             // SAFETY: `_api` holds `nv_rs_rm_api_lock`, which ranks above `nv_rs_rmapi_node_lock`.
             crate::rmapi_node::with_rmapi_node_lock_from_api(&mut || {
                 if let Some(clocks) = held {
-                    crate::rmapi_node::gp100_plan_state(pci, true, clocks);
+                    crate::rmapi_node::gp100_plan_state(pci, true, clocks, pwr_cap_on);
                 }
                 if safety_fault {
                     crate::rmapi_node::gp100_set_safety_fault(pci, true);

@@ -3978,7 +3978,10 @@ impl GpuFacts {
     /// with GSP-RM do not come here.
     pub fn has_power_governor(&self) -> bool {
         (self.is_gv100() && self.gv100_gr_static_info_loaded)
-            || (self.is_gp100() && self.gp100_plan && self.gp100_pwr_cap_on)
+            || (self.is_gp100()
+                && self.gp100_plan
+                && self.gp100_plan_held
+                && self.gp100_pwr_cap_on)
     }
     /// The framebuffer region that `0x20801320` reports: the client heap, whose size `HEAP_SIZE` of
     /// `0x20801303` also gives, and the number of L2 partitions. `None` while no engine runs, or if

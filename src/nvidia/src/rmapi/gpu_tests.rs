@@ -16749,14 +16749,20 @@ fn gp100_with_active_plan_and_power_cap_accepts_210w_limit() {
     };
     let mut sub = Gp100Subdevice::with_chip(0x1300_00a1, 0x15f8_10de);
     let set = CMD_PMGR_PWR_POLICY_IDX_LIMIT_ARB_INPUT_SET;
-    // Plan running without gp100_pwr_cap: still refused (SD-155).
+    // Plan running without gp100_pwr_cap or after hold ended: still refused (SD-155).
     sub.facts().gp100_plan = true;
+    sub.facts().gp100_plan_held = true;
     sub.facts().gp100_pwr_cap_on = false;
     assert!(!sub.facts().has_power_governor());
     assert_eq!(ask(&mut sub, set, 210_000).0, 0x56);
 
-    // Plan running with gp100_pwr_cap=1: accepts 210 W, rejects 251 W.
+    sub.facts().gp100_plan_held = false;
     sub.facts().gp100_pwr_cap_on = true;
+    assert!(!sub.facts().has_power_governor());
+    assert_eq!(ask(&mut sub, set, 210_000).0, 0x56);
+
+    // Plan actively holding with gp100_pwr_cap=1: accepts 210 W, rejects 251 W.
+    sub.facts().gp100_plan_held = true;
     assert!(sub.facts().has_power_governor());
     assert_eq!(ask(&mut sub, set, 210_000).0, 0);
     assert_eq!(sub.facts().power_limit_mw, 210_000);

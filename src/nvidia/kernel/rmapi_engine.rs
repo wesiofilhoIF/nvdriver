@@ -1911,8 +1911,6 @@ struct PascalEngines {
     faulted: u32,
     /// Those that hold a context of the TSG asked for.
     holding: u32,
-    /// Busy ones whose context may be that of the TSG: no TSG was given, or the word names none.
-    unnamed_busy: u32,
 }
 
 /// One GV100 hardware P2P peer slot (`peer_id` in `0..8`, NVLink HSHUB or PCIe Mailbox).
@@ -2502,13 +2500,15 @@ impl nv_rs_core::gpu::gv100_ce_scrub::ScrubCeHw for LiveScrubCeIo<'_> {
             || self.hbm_owns_sched_disable(runlist)
     }
     fn defer_sched_enable(&self, runlist: u32) -> bool {
+        let bit = 1u32 << (runlist & 31);
         ((self.engine.hbm_sched_held() >> (runlist & 31)) & 1) != 0
             || (runlist == 0 && is_gr_reset_in_flight(self.engine.pci))
-            // Pascal only: `gv100_ce_scrub` pauses without queuing the RC reclaim worker (unlike
-            // `rc_clear_engine_faults`, which queues `queue_rc_sched_restore_reclaim()`), so
-            // GV100 cannot defer here.
-            || (self.engine.arch_mode.is_pascal()
-                && !self.engine.rc_preempt_complete(1 << (runlist & 31)))
+            || ((self.engine.arch_mode.is_pascal()
+                || (self.engine.scrub_ce.pending_sched_restore_mask
+                    | self.engine.scrub_ce.unissued_preempt)
+                    & bit
+                    != 0)
+                && !self.engine.rc_preempt_complete(bit))
     }
     fn hbm_owns_sched_disable(&self, runlist: u32) -> bool {
         ((self.engine.hbm_sched_pause_owned() >> (runlist & 31)) & 1) != 0
@@ -3502,9 +3502,13 @@ impl LiveEngine {
             return true;
         }
         match self.pci_read32_checked(SCHED_DISABLE_REG) {
-            Ok(sched) if sched != u32::MAX && (sched >> 20) != 0xbad => self
-                .pci_write32_checked(SCHED_DISABLE_REG, sched & !clear_mask)
-                .is_ok(),
+            Ok(sched) if sched != u32::MAX && (sched >> 20) != 0xbad => {
+                self.pci_write32_checked(SCHED_DISABLE_REG, sched & !clear_mask)
+                    .is_ok()
+                    && self
+                        .read_pri_register(SCHED_DISABLE_REG as u32)
+                        .is_some_and(|after| after & clear_mask == 0)
+            }
             _ => false,
         }
     }
@@ -8063,6 +8067,7 @@ impl LiveEngine {
         }
         self.begin_runtime();
         self.used_runlists = 0;
+        self.scrub_ce = ScrubCeState::empty();
         self.tracked_tsgs.clear_and_free();
         self.tracked_channels.clear_and_free();
         self.free_pt_4k.clear_and_free();
@@ -8898,6 +8903,20 @@ impl LiveEngine {
         }
     }
 
+    /// Retries one journaled RC `SCHED_DISABLE` restore hold, reissuing any unissued RC runlist
+    /// preempt (`0x2638`) and verifying preempt completion before re-enabling scheduling.
+    fn retry_one_rc_sched_restore(&mut self, rl: u32) {
+        let bit = 1u32 << (rl & 31);
+        if self.scrub_ce.unissued_preempt & bit != 0 && !self.issue_rc_preempt(bit) {
+            return;
+        }
+        if !self.rc_preempt_complete(bit) {
+            return;
+        }
+        let mut io = self.scrub_ce_io(None);
+        let _ = nv_rs_core::gpu::gv100_ce_scrub::retry_pending_sched_restore(&mut io, rl);
+    }
+
     /// Retries any journaled RC `SCHED_DISABLE` restore holds on this engine, keeping
     /// runlist 0 paused while an asynchronous runtime GR0 reset is still in flight.
     /// Returns `true` while any hold remains pending (re-queued on the 100 ms reclaim cadence).
@@ -8912,8 +8931,7 @@ impl LiveEngine {
             if (pending & bit) == 0 || (rl == 0 && gr_in_flight) {
                 continue;
             }
-            let mut io = self.scrub_ce_io(None);
-            let _ = nv_rs_core::gpu::gv100_ce_scrub::retry_pending_sched_restore(&mut io, rl);
+            self.retry_one_rc_sched_restore(rl);
         }
         self.scrub_ce.pending_sched_restore_mask != 0
     }
@@ -9217,12 +9235,7 @@ impl LiveEngine {
         ScrubCeOutcome::Done
     }
 
-    /// Returns a per-TSG GR MAIN context buffer in VRAM, initializing it on first use by
-    /// copying the immutable FECS-saved golden context image (`gr_ctx_vram`, `_nv033210rm`).
-    /// GP100 runtime teardown only: pulse PFIFO, PGRAPH and the copy engines through
-    /// `NV_PMC_ENABLE` so a channel a killed client left hung cannot keep the teardown from
-    /// reaching the ACR restore, which holds GR and FIFO in reset anyway. `reason`: 1 drain timed
-    /// out, 2 unbind failed, 4 GR not idle.
+    /// True when every runlist bit in `mask` reads clear in `RUNLIST_PREEMPT_REG` (`0x2638`).
     fn runlist_preempt_clear(&self, mask: u32) -> bool {
         self.read_pri_register(RUNLIST_PREEMPT_REG as u32)
             .is_some_and(|v| v & mask == 0)
@@ -9279,7 +9292,6 @@ impl LiveEngine {
             tags,
             faulted: 0,
             holding: 0,
-            unnamed_busy: 0,
         };
         let mut left = tags;
         while left != 0 {
@@ -9291,19 +9303,14 @@ impl LiveEngine {
             if tsg.is_some_and(|tsg| legacy_fifo::engine_holds_tsg(status, tsg)) {
                 engines.holding |= 1 << tag;
             }
-            if status & (1 << 31) != 0
-                && (tsg.is_none() || legacy_fifo::engine_context_state(status) == 0)
-            {
-                engines.unnamed_busy |= 1 << tag;
-            }
             left &= left - 1;
         }
         Some(engines)
     }
 
     /// The PFIFO tag of the engine to recover. GP100 shares runlist 0 between GR0 and CE2 (tags 0
-    /// and 11): there only an exception of GR0 itself, the TSG that the engine holds or a unique
-    /// fault identifies it; busy alone does not.
+    /// and 11): there only an exception of GR0 itself, the TSG that the engine holds, or (when no
+    /// TSG is known) a unique fault identifies it; busy alone does not.
     fn rc_engine_id(&self, target: RcTarget) -> Option<u32> {
         if !self.arch_mode.is_pascal() {
             return Some(target.runlist);
@@ -9312,16 +9319,20 @@ impl LiveEngine {
             return Some(0);
         }
         let engines = self.pascal_engines(target.runlist, target.tsg)?;
-        let _ = engines.unnamed_busy;
-        [
-            engines.tags,
-            engines.faulted & engines.holding,
-            engines.holding,
-            engines.faulted,
-        ]
-        .into_iter()
-        .find(|mask| mask.is_power_of_two())
-        .map(u32::trailing_zeros)
+        let candidates = if target.tsg.is_some() {
+            [engines.tags, engines.faulted & engines.holding, engines.holding, 0]
+        } else {
+            [
+                engines.tags,
+                engines.faulted & engines.holding,
+                engines.holding,
+                engines.faulted,
+            ]
+        };
+        candidates
+            .into_iter()
+            .find(|mask| mask.is_power_of_two())
+            .map(u32::trailing_zeros)
     }
 
     /// The MMU fault id that a fault trigger on engine `tag` raises: 0 on a GV100, PTOP's on Pascal.
@@ -9881,8 +9892,9 @@ impl LiveEngine {
             // WPR unlock never time out and leave BAR0 leaked across module reloads.
             let fstat = self.hub_mmu_fault_status();
             let tsg_preempt = self.rd32(TSG_PREEMPT_REG);
-            if fstat.is_some_and(|fstat| fstat != u32::MAX && (fstat & 0x8000_0000) != 0)
-                || (tsg_preempt != u32::MAX && (tsg_preempt & (1 << 20)) != 0)
+            if !gp100
+                && (fstat.is_some_and(|fstat| fstat != u32::MAX && (fstat & 0x8000_0000) != 0)
+                    || (tsg_preempt != u32::MAX && (tsg_preempt & (1 << 20)) != 0))
             {
                 recovery_ran = true;
                 let pmc = self.rd32(0x200);
@@ -9903,8 +9915,9 @@ impl LiveEngine {
             // If a recovery step (fault cancel or CE reset) ran after an initial runlist
             // preempt timeout, clear the runlist failure ONLY when `RUNLIST_PREEMPT_REG`
             // independently confirms that all used runlist bits have retired. Never treat
-            // `wait_gr_idle()` as CE runlist retirement confirmation.
-            if !runlist_clean && runlist_preempt_issued && recovery_ran {
+            // `wait_gr_idle()` as CE runlist retirement confirmation. On GP100 a failed
+            // `reset_gp100_channel_hardware` must stay unconfirmed.
+            if !gp100 && !runlist_clean && runlist_preempt_issued && recovery_ran {
                 for _ in 0..1_000 {
                     match self.pci_read32_checked(RUNLIST_PREEMPT_REG) {
                         Ok(v) if v != u32::MAX && (v >> 20) != 0xbad => {
@@ -10096,6 +10109,9 @@ impl LiveEngine {
         }
         if runlist_clean {
             self.used_runlists = 0;
+            self.scrub_ce.unissued_preempt = 0;
+            self.scrub_ce.pending_sched_restore_mask = 0;
+            self.scrub_ce.pending_sched_orig_mask = 0;
         }
         if pt_clean && hw_clean {
             self.clear_and_free();
@@ -11084,6 +11100,7 @@ impl LiveEngine {
         self.reset_mig_and_pmu_defaults(true);
         self.begin_runtime();
         self.used_runlists = 0;
+        self.scrub_ce = ScrubCeState::empty();
         self.tracked_tsgs.clear_and_free();
         self.tracked_channels.clear_and_free();
         self.free_pt_4k.clear_and_free();
@@ -13413,8 +13430,7 @@ impl Engine for LiveEngine {
             && (self.scrub_ce.pending_sched_restore_mask & (1u32 << rl)) != 0
             && !(runlist == 0 && is_gr_reset_in_flight(self.pci))
         {
-            let mut io = self.scrub_ce_io(None);
-            let _ = nv_rs_core::gpu::gv100_ce_scrub::retry_pending_sched_restore(&mut io, runlist);
+            self.retry_one_rc_sched_restore(runlist);
         }
         if st == status::TIMEOUT && self.arch_mode.is_pascal() {
             let pending = self.rd32(0x2284u64 + 8 * u64::from(runlist));
@@ -35436,5 +35452,118 @@ mod tests {
         assert_eq!(SCHEDULED_RC.with(|v| v.borrow().clone()), std::vec![(i1, 62, 0, 0, 0), (i2, 62, 0, 0, 0), (i1_sib, 62, 0, 0, 0)]);
         // SAFETY: test holds pool lock with no remaining borrows of the engine pool.
         unsafe { (*rn::test_engine_pool()).clear_test_engine() };
+    }
+
+    #[test]
+    fn retry_pending_rc_sched_restores_reissues_preempt_and_verifies_readback_on_pascal_and_gv100() {
+        for mode in [EngineArchMode::Pascal(ChipId::Gp100), EngineArchMode::VoltaGv100] {
+            let mock = MockPraminGuard::install();
+            let mut eng = LiveEngine::new();
+            eng.active = true;
+            eng.gpu_id = 7;
+            eng.pci = mock.pci();
+            eng.arch_mode = mode;
+            eng.scrub_ce.pending_sched_restore_mask = 1;
+            eng.scrub_ce.pending_sched_orig_mask = 0;
+            eng.scrub_ce.unissued_preempt = 1;
+            mock.with(|m| {
+                m.latching_regs.push(SCHED_DISABLE_REG);
+                m.plain_regs.insert(SCHED_DISABLE_REG, 1);
+                m.plain_regs.insert(RUNLIST_PREEMPT_REG, 1);
+            });
+            // Preempt register still busy: cannot reissue or restore yet.
+            assert!(eng.retry_pending_rc_sched_restores());
+            assert_eq!(eng.scrub_ce.unissued_preempt, 1);
+            assert_eq!(eng.scrub_ce.pending_sched_restore_mask, 1);
+            assert_eq!(mock.with(|m| m.plain_regs[&SCHED_DISABLE_REG]), 1);
+
+            // Once 0x2638 clears, retry reissues the preempt and restores 0x2630.
+            mock.with(|m| {
+                m.plain_regs.insert(RUNLIST_PREEMPT_REG, 0);
+            });
+            assert!(!eng.retry_pending_rc_sched_restores());
+            assert_eq!(eng.scrub_ce.unissued_preempt, 0);
+            assert_eq!(eng.scrub_ce.pending_sched_restore_mask, 0);
+            assert_eq!(mock.with(|m| m.plain_regs[&SCHED_DISABLE_REG]), 0);
+            assert!(mock.with(|m| m.reg_writes.contains(&(RUNLIST_PREEMPT_REG, 1))));
+        }
+    }
+
+    #[test]
+    fn clear_sched_disable_mask_verifies_readback_clears_bits() {
+        let mock = MockPraminGuard::install();
+        let mut eng = LiveEngine::new();
+        eng.active = true;
+        eng.gpu_id = 7;
+        eng.pci = mock.pci();
+        eng.arch_mode = EngineArchMode::Pascal(ChipId::Gp100);
+        mock.with(|m| {
+            m.latching_regs.push(SCHED_DISABLE_REG);
+            m.plain_regs.insert(SCHED_DISABLE_REG, 1);
+        });
+        assert!(eng.clear_sched_disable_mask(1));
+        assert_eq!(mock.with(|m| m.plain_regs[&SCHED_DISABLE_REG]), 0);
+
+        // Ignored write (register stays set) must fail readback verification.
+        mock.with(|m| {
+            m.latching_regs.retain(|&r| r != SCHED_DISABLE_REG);
+            m.plain_regs.insert(SCHED_DISABLE_REG, 1);
+        });
+        assert!(!eng.clear_sched_disable_mask(1));
+
+        // Stuck readback (PRI error word) must fail.
+        mock.with(|m| {
+            m.plain_regs.insert(SCHED_DISABLE_REG, 0xbadf_0001);
+        });
+        assert!(!eng.clear_sched_disable_mask(1));
+    }
+
+    #[test]
+    fn pascal_shared_runlist_refuses_unrelated_faulted_engine_when_tsg_is_known() {
+        let mock = MockPraminGuard::install();
+        let mut eng = LiveEngine::new();
+        eng.active = true;
+        eng.gpu_id = 7;
+        eng.pci = mock.pci();
+        eng.arch_mode = EngineArchMode::Pascal(ChipId::Gp100);
+        // GP100 PTOP entries: GR0 (rl=0, tag=0, fault=0) and CE2 (rl=0, tag=11, fault=27).
+        let ptop = [
+            0x8006183eu32,
+            0x80000003,
+            0x00400005,
+            0xac03aa3e,
+            0x8000004f,
+            0x081040dd,
+        ];
+        mock.with(|m| {
+            m.plain_regs.insert(u64::from(gp100_cold_post::PCI_ID), gp100_cold_post::P100_PCI_ID);
+            for (i, w) in ptop.iter().enumerate() {
+                m.plain_regs.insert(u64::from(mmu_v1::NV_PTOP_DEVICE_INFO_BASE) + (i as u64) * 4, *w);
+            }
+            // GR0 idle; CE2 faulted on a DIFFERENT TSG (tsg 9).
+            m.plain_regs.insert(u64::from(nv_rs_core::fifo::load::ENGINE_STATUS), 0);
+            m.plain_regs.insert(
+                u64::from(nv_rs_core::fifo::load::ENGINE_STATUS + 8 * 11),
+                (1 << 30) | (1 << 13) | 0x1009,
+            );
+        });
+        // Known TSG 5: neither engine holds TSG 5 -> must NOT blame CE2!
+        assert_eq!(
+            eng.rc_engine_id(RcTarget {
+                runlist: 0,
+                tsg: Some(5),
+                gr_exception: false,
+            }),
+            None
+        );
+        // Known TSG 9: CE2 holds TSG 9 -> selects tag 11!
+        assert_eq!(
+            eng.rc_engine_id(RcTarget {
+                runlist: 0,
+                tsg: Some(9),
+                gr_exception: false,
+            }),
+            Some(11)
+        );
     }
 }

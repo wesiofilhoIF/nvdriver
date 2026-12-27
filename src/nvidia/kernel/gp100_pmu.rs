@@ -4205,6 +4205,11 @@ impl Rtos {
         self.holding
     }
 
+    /// True while the host power-cap governor (`cap_tick`) is actively enforcing a limit.
+    pub(crate) fn power_cap_active(&self) -> bool {
+        self.cap_on && self.holding && self.plan_rung != NO_RUNG && self.rung != NO_RUNG
+    }
+
     /// True once an unconfirmed or failed hold end latched a safety fault.
     pub(crate) fn safety_fault(&self) -> bool {
         self.safety_fault

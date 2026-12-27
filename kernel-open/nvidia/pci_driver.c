@@ -782,6 +782,14 @@ static int nv_rs_pm_power_on_and_verify(struct device *dev,
         nv_rs_pm_return_to_d3hot(pdev, true);
         return -EIO;
     }
+    if (nv_rs_gpu_owner_runtime_lost(owner) ||
+        !nv_rs_gpu_owner_gp107_runtime_retired(owner)) {
+        dev_err(dev,
+                "PM resume refusing bus mastering for unretired or lost Pascal runtime (gpu_id=0x%08x); leaving device in D3hot with bus mastering disabled\n",
+                gpu_id);
+        nv_rs_pm_return_to_d3hot(pdev, true);
+        return -EIO;
+    }
     lease = nv_rs_gpu_owner_pci_get(owner);
     if (!lease) {
         dev_err(dev,
@@ -792,6 +800,8 @@ static int nv_rs_pm_power_on_and_verify(struct device *dev,
     }
     if (nv_rs_pci_is_suspend_dma_revoked(lease)) {
         if (!nv_rs_gpu_owner_runtime_stop_bounded(owner, 0) ||
+            nv_rs_gpu_owner_runtime_lost(owner) ||
+            !nv_rs_gpu_owner_gp107_runtime_retired(owner) ||
             nv_rs_gpu_pm_quarantine_state(gpu_id) != NV_RS_PM_QUARANTINE_NONE) {
             nv_rs_pci_put(lease);
             dev_err(dev,

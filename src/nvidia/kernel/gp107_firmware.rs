@@ -2309,6 +2309,10 @@ impl Gp100Hold<'_, '_> {
         !self.aperture_lost && self.rtos.holding()
     }
 
+    pub(crate) fn power_cap_active(&self) -> bool {
+        !self.aperture_lost && self.rtos.power_cap_active()
+    }
+
     pub(crate) fn safety_fault(&self) -> bool {
         self.aperture_lost || self.rtos.safety_fault()
     }
