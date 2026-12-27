@@ -37,22 +37,20 @@ unsafe extern "C" {
     fn fixture_pci_close(value: *mut core::ffi::c_void) -> i32;
 }
 
-/// CHARACTERIZATION of audited defect F1 (gp100_pmu.rs:1826-1832) against REAL
-/// production code over emulated IO - NOT an endorsement of the behaviour and NOT
-/// a regression expectation: `retire_reset_and_restore` retires the guard, runs
-/// the real `reset_pmu`, and when the reset FAILS it keeps `running` set, still
-/// reaches the best-effort rail step (a documented no-op while the boot snapshot
-/// is unset on a freshly allocated Rtos), and records nothing about the failure.
-/// Phase 1 is the control positive proving the assertions pin the failure branch
-/// specifically; phase 2 injects the fault through the register fixture (every
-/// PMC_ENABLE read fails) so the real error path runs. Any future fix MUST update
-/// phase 2 BY DESIGN - the comments carry the defect reference so the evidence
-/// cannot drift into silence. Nothing here touches hardware: every read/write
-/// lands in the dma-mock emulation. Clock/rail safety questions remain explicitly
-/// unproven offline; latch/gating is never thermal protection.
+/// Fail-closed REGRESSION suite for the F1 area against REAL production code over
+/// emulated IO - never hardware; every read/write lands in the dma-mock emulation.
+/// Phase order matters: the failure-injection knob is persistent once armed, so all
+/// success phases run first. Post-fix expectations (GPT-6.2 audit round): an
+/// UNCONFIRMED reset must NOT write rails (a seeded wrong period word survives),
+/// must latch the safety fault (reason 8), and must preserve `running`; a CONFIRMED
+/// reset still restores rails. On the pre-fix baseline these behaviours are inverted
+/// (rails written after failed reset, silently) - the baseline pair was demonstrated
+/// separately with the previous characterization test, which asserted the bug as it
+/// stood. Nothing here claims thermal protection: skipping a write, latching, and
+/// notes are reporting/containment-of-change only. Clock-compatibility evidence
+/// before ANY restore remains a separate open blocker.
 #[test]
-fn retire_reset_failed_injection_characterization() {
-    use super::super::{reset_pmu};
+fn retire_reset_fail_closed_regression() {
     unsafe extern "C" {
         fn fixture_pci_create() -> *mut core::ffi::c_void;
         fn fixture_pci_close(value: *mut core::ffi::c_void) -> i32;
@@ -71,11 +69,6 @@ fn retire_reset_failed_injection_characterization() {
 
     let token = unsafe { fixture_pci_create() };
     assert!(!token.is_null());
-    unsafe {
-        fixture_mmio_disable();
-        fixture_mmio_enable();
-        fixture_mmio_set(0x200, 0x0000_2100);
-    }
     let info = crate::gpu::ProbeInfo {
         vendor: 0x10de,
         device: 0x1c20,
@@ -106,7 +99,6 @@ fn retire_reset_failed_injection_characterization() {
     let lease = unsafe { crate::gpu::GpuLease::acquire_pinned(gpu) }.expect("acquire test GPU lease");
     // SAFETY: as above; this serialized process owns the storage.
     let mut guard = unsafe { lease.lock_register_io() }.expect("lock_register_io");
-
     let mut rtos_storage = match RtosStorage::allocate(
         token,
         &synthetic_wpr_image(0x5e00),
@@ -116,52 +108,10 @@ fn retire_reset_failed_injection_characterization() {
         Err(error) => panic!("allocation failed: {error}"),
     };
 
-    // Phase 1 - control positive: no injection, the real reset succeeds.
-    let writes_before = unsafe { fixture_mmio_writes() };
-    {
-        let rtos = rtos_storage.get();
-        rtos.running = true; // pre-set: the assertion must have teeth
-        // SAFETY: production private method of Rtos; disjoint borrows owned here.
-        rtos.retire_reset_and_restore(&mut guard);
-        assert!(!rtos.running, "control: a successful real reset clears running");
-    }
-    assert!(
-        unsafe { fixture_mmio_writes() } > writes_before,
-        "control: the real reset sequence wrote emulated registers"
-    );
-
-    // Phase 2 - injection (defect F1 characterization): every PMC_ENABLE read
-    // fails, so the REAL reset_pmu propagates its error; retire_reset_and_restore
-    // keeps running=true and logs nothing about the failure.
-    unsafe { fixture_mmio_fail_read(0x200) };
-    assert!(
-        guard.read(0x200).is_err(),
-        "the injection must actually fail reads"
-    );
-    let rt_inj = reset_pmu(&mut guard);
-    assert!(rt_inj.is_err(), "the injected fault must reach the real reset_pmu");
-    {
-        let rtos = rtos_storage.get();
-        rtos.running = true;
-        // SAFETY: production private method of Rtos; disjoint borrows owned here.
-        rtos.retire_reset_and_restore(&mut guard);
-        assert!(
-            rtos.running,
-            "CHARACTERIZATION defect F1: the failed real reset leaves running set \
-             and silent - a future fix must change this assertion by design"
-        );
-    }
-
-    // Phase 3 - record the rail restoration itself. Synthesize the arm-time window
-    // and PWM snapshot (the same internally consistent values the core Window tests
-    // use: Pwm([0xa0,0x50,0xa0,0x3b]), cap 62, driven lines decoding to code 85,
-    // floor 82), seed the emulated registers so every watched word matches the
-    // snapshot EXCEPT the channel-0 period (deliberately wrong at 0xb0, to prove the
-    // restore write lands), keep the reset failure armed, and run the REAL
-    // retire_reset_and_restore once more. CHARACTERIZATION only: the production code
-    // restores rails AFTER a failed reset - existing behaviour, explicitly NOT
-    // desirable and NOT silicon proof; every register lives in the dma-mock
-    // emulation, no hardware is touched.
+    // Synthetic arm-time window + PWM snapshot on the real object (core-tested
+    // consistent values: Pwm([0xa0,0x50,0xa0,0x3b]), cap 62, driven lines decoding
+    // to code 85, floor 82). Seeding helper: everything matches the snapshot except
+    // the channel-0 period, which callers set deliberately.
     {
         let rtos = rtos_storage.get();
         let mut synthetic_window = Window::default();
@@ -175,42 +125,90 @@ fn retire_reset_failed_injection_characterization() {
             .expect("synthetic window values must be internally consistent");
         rtos.window = synthetic_window;
         rtos.snapshot = Some(Pwm([0xa0, 0x50, 0xa0, 0x3b]));
-        rtos.running = true;
     }
-    // Seed the emulated registers: PWM words per the snapshot (channel-0 period
-    // deliberately wrong), VID lines per the snapshot pattern. Offsets mirror the
-    // core gp100_guard test board (PWM register list + pub VID_LINES).
-    unsafe {
-        fixture_mmio_set(0x20340, 0xb0); // WRONG on purpose: restore must overwrite
-        fixture_mmio_set(0x20344, 0x50);
-        fixture_mmio_set(0x20348, 0xa0);
-        fixture_mmio_set(0x2034c, 0x3b);
-        for (index, &register) in nv_rs_core::gpu::gp100_guard::VID_LINES.iter().enumerate() {
-            let value = [0x7000u32, 0x2000, 0x7000, 0x2000, 0x7000, 0x2000, 0x7000][index];
-            fixture_mmio_set(u64::from(register), value);
+    let lines = [0x7000u32, 0x2000, 0x7000, 0x2000, 0x7000, 0x2000, 0x7000];
+    let seed = |fault_word_index: Option<usize>, wrong_period: u32| {
+        unsafe {
+            fixture_mmio_disable();
+            fixture_mmio_enable();
+            fixture_mmio_set(0x20340, wrong_period);
+            fixture_mmio_set(0x20344, 0x50);
+            fixture_mmio_set(0x20348, 0xa0);
+            fixture_mmio_set(0x2034c, 0x3b);
+            for (index, &register) in nv_rs_core::gpu::gp100_guard::VID_LINES.iter().enumerate() {
+                let value = match fault_word_index {
+                    Some(faulty) if faulty == index => 0xbad0_0000,
+                    _ => lines[index],
+                };
+                fixture_mmio_set(u64::from(register), value);
+            }
         }
-    }
-    let writes_before_phase3 = unsafe { fixture_mmio_writes() };
+    };
+
+    // Phase 1 - success control: the confirmed reset restores the rails (the seeded
+    // wrong period word is overwritten back to the snapshot value).
+    seed(None, 0xb0);
+    let writes_before = unsafe { fixture_mmio_writes() };
     {
         let rtos = rtos_storage.get();
-        // SAFETY: production private method of Rtos; disjoint borrows owned here.
-        rtos.retire_reset_and_restore(&mut guard);
-        assert!(
-            rtos.running,
-            "CHARACTERIZATION defect F1 (again): failed reset still leaves running set"
-        );
+        rtos.running = true;
+        // SAFETY: production private method; disjoint borrows owned by this test.
+        let result = rtos.retire_reset_and_restore(&mut guard);
+        assert!(result.is_ok(), "control: the clean reset must confirm");
+        assert!(!rtos.running, "control: a confirmed reset clears running");
     }
     assert!(
-        unsafe { fixture_mmio_writes() } >= writes_before_phase3 + 4,
-        "the rail restore wrote the PWM words after the FAILED reset"
+        unsafe { fixture_mmio_writes() } > writes_before,
+        "control: the restore wrote emulated registers"
     );
-    let restored_period = guard.read(0x20340).expect("readback emulated");
     assert_eq!(
-        restored_period, 0xa0,
-        "CHARACTERIZATION: the snapshot period word was written over the seeded wrong \
-         value despite the failed reset (emulated evidence of the rail-restore write)"
+        guard.read(0x20340).ok(),
+        Some(0xa0),
+        "control: the snapshot period word was restored over the seeded wrong value"
     );
 
+    // Phase 2 - invalid readback CONTENT under a confirmed reset: one VID line
+    // register answers a PRI fault word; the best-effort rail restore must still
+    // complete (records its failures internally via the RESTORE notes) without
+    // corrupting the settled state. Mock-level limit: the note payloads themselves
+    // are not readable across modules here.
+    seed(Some(1), 0xb0);
+    {
+        let rtos = rtos_storage.get();
+        rtos.running = true;
+        // SAFETY: as above.
+        let result = rtos.retire_reset_and_restore(&mut guard);
+        assert!(result.is_ok(), "the reset confirms independently of rail contents");
+        assert!(!rtos.running);
+    }
+
+    // Phase 3 - FAIL-Closed (the fixed behaviour): the reset is unconfirmed, so the
+    // rails are NOT touched - the seeded wrong period word survives - `running` is
+    // preserved, and the uncertain state is latched through the safety-fault path.
+    seed(None, 0xb0);
+    // Arm AFTER the seed: fixture_mmio_disable() inside seed() would clear the knob.
+    unsafe { fixture_mmio_fail_read(0x200) };
+    {
+        let rtos = rtos_storage.get();
+        rtos.running = true;
+        // SAFETY: as above.
+        let result = rtos.retire_reset_and_restore(&mut guard);
+        assert!(result.is_err(), "the injected fault must reach the real reset_pmu");
+        assert!(
+            rtos.running,
+            "F1 preservation: running stays set while the reset is unconfirmed"
+        );
+    }
+    assert_eq!(
+        guard.read(0x20340).ok(),
+        Some(0xb0),
+        "FAIL-CLOSED: no rail write lands after an unconfirmed reset (pre-fix baseline \
+         wrote the snapshot value here - the bug this test now forbids)"
+    );
+    assert!(
+        rtos_storage.get().safety_fault,
+        "the uncertain state is latched (safety-fault reason 8) - reporting, never protection"
+    );
 
     drop(rtos_storage);
     drop(guard);
@@ -222,7 +220,6 @@ fn retire_reset_failed_injection_characterization() {
         let _ = fixture_pci_close(token);
     }
 }
-
 
 /// The composed minimum WPR image `pmu_boot_vector` accepts - the same layout pinned by the
 /// core test `boot_vector_comes_from_the_pmu_header` (nv_rs_core::gpu::gp100_rtos): falcon

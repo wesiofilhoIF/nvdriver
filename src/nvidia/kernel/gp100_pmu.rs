@@ -1770,7 +1770,7 @@ impl Rtos {
                     // rail restore (writes safely return `-ENODEV` if the device is gone, and
                     // if still on the bus the PMU is never left running unguarded with elevated
                     // rails).
-                    self.retire_reset_and_restore(guard);
+                    let _ = self.retire_reset_and_restore(guard);
                 }
             }
             return Err(self.fail(phase, -5));
@@ -1802,7 +1802,7 @@ impl Rtos {
         // Stop the PMU first so nothing drives the PWM while it is restored (the guard first, so
         // its callback cannot run during this reset).
         self.latched |= gp100_guard::state::TRIPPED;
-        self.retire_reset_and_restore(guard);
+        let _ = self.retire_reset_and_restore(guard);
         self.fail(phase, -5)
     }
 
@@ -1823,12 +1823,33 @@ impl Rtos {
     /// (when the guard latched without `TRIPPED`, i.e. `LOST` or `HALTED`), and `stop`.
     /// Clears `self.running` only if `reset_pmu` succeeds so a subsequent `Rtos::stop` still
     /// retries and propagates any `-110` scrub timeout before ACR unload.
-    fn retire_reset_and_restore(&mut self, guard: &mut LockedGpuRegisters) {
+    /// Fail-closed on an UNCONFIRMED reset (audit round GPT-6.2): the rails are NOT
+    /// restored in that case. Returning boot-snapshot voltages over clock domains that
+    /// may still sit at a higher rung is the undervoltage pattern this branch must not
+    /// guess at; leaving them untouched keeps the last commanded voltage/frequency pair
+    /// coherent. That containment-of-change is NOT thermal protection - neither the
+    /// skipped write, the latch, nor any note protects temperature or power - and no
+    /// speculative sequence replaces it: owner/resource state is preserved (`running`
+    /// stays set, transport and reservations untouched), the uncertain state is latched
+    /// through the existing safety-fault path with a dedicated reason, and the error is
+    /// returned so callers decide (`Rtos::stop` retries and propagates). Clock-compatibility
+    /// evidence before ANY restore (even after a confirmed reset) remains a separate open
+    /// blocker; this change only stops making things worse when the reset is unconfirmed.
+    fn retire_reset_and_restore(&mut self, guard: &mut LockedGpuRegisters) -> Result<(), i32> {
         self.retire_guard();
-        if reset_pmu(guard).is_ok() {
-            self.running = false;
+        match reset_pmu(guard) {
+            Ok(()) => {
+                self.running = false;
+                self.restore_rails(guard);
+                Ok(())
+            }
+            Err(error) => {
+                // Safety-fault reason 8: rail restore skipped because the PMU reset is
+                // unconfirmed; board state indeterminate. Reporting only - never control.
+                self.latch_safety_fault(self.rung_mhz(self.rung as usize), 0, 8);
+                Err(error)
+            }
         }
-        self.restore_rails(guard);
     }
 
     /// Phase 7: the always-on guard, right after the CPU start. A guard that cannot start fails
@@ -5531,8 +5552,10 @@ impl Rtos {
 
     /// Ends the hold with register I/O when `Aperture::close` fails with a non-`-ENODEV` error
     /// (e.g. `-EIO` PRAMIN readback mismatch while BAR0 is still reachable): retires the guard,
-    /// then resets the PMU and restores the rails, restores the divider, shuts down the transport,
-    /// notes `HOLD_END(Failure)` if a hold was active, and latches a safety fault.
+    /// then resets the PMU and restores the rails ONLY while that reset is confirmed (an
+    /// unconfirmed reset leaves the rails untouched and latches safety-fault reason 8 - the
+    /// skip is containment-of-change, never thermal protection), restores the divider, shuts
+    /// down the transport, notes `HOLD_END(Failure)` if a hold was active, and latches a safety fault.
     #[inline(never)]
     pub(crate) fn abort_hold_with_io(&mut self, guard: &mut LockedGpuRegisters) {
         let rung = self.rung as usize;
@@ -5546,7 +5569,7 @@ impl Rtos {
         }
         if was_holding || self.running || self.guard.is_some() {
             self.latched |= gp100_guard::state::TRIPPED;
-            self.retire_reset_and_restore(guard);
+            let _ = self.retire_reset_and_restore(guard);
             self.hub_restore(guard, hub_at::TRIP);
         }
         if was_holding {
@@ -5973,7 +5996,10 @@ impl Rtos {
             if bits & gp100_guard::state::TRIPPED != 0 {
                 self.restore_rails(guard);
             } else {
-                self.retire_reset_and_restore(guard);
+                // Ignored deliberately: `running` stays set on an unconfirmed reset and
+                // the retry below re-runs reset_pmu with `?` propagation (audit note: the
+                // fail-closed skip keeps rails untouched until that retry confirms).
+                let _ = self.retire_reset_and_restore(guard);
             }
         }
         if !self.running {
