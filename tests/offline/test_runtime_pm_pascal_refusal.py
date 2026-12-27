@@ -332,7 +332,8 @@ int main(void)
     assert(enable_mem_calls == 0 && restore_state_calls == 0 && gen_advances == 0);
     assert(device_enabled && pm_flags == 0);
     /* The diagnostic claims only what the fence helper proved: with a verified
-     * fence, drain+readback are reported and nothing says "attempted". */
+     * fence, drain+readback are reported (plus the disconnected-device caveat)
+     * and nothing says "attempted". */
     assert(strstr(g_last_msg, "transactions drained") != NULL);
     assert(strstr(g_last_msg, "WITHOUT confirmation") == NULL);
 

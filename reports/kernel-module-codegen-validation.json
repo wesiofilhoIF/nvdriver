@@ -33,7 +33,7 @@
   "unattributable_duplicate_names": 2,
   "elf_machine": "Advanced Micro Devices X86-64",
   "object_sha256": "21718cedbd4880db28c7bfcf4ad2cafb97cd574a17f9b4e5190139ebf2c03420",
-  "module_sha256": "f7bd0d4a942f74238d16000063a172526fdaa7c628cd701515984e9bf864f70b",
+  "module_sha256": "330538570c6a4c20ba05b171e2d6941e8feca3c362ca4644eba90e04e8ef3653",
   "undefined_kernel_symbols": [
     "                 U BUG_func",
     "                 U USER_PTR_MAX",

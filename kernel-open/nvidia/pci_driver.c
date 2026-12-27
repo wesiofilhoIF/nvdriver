@@ -668,17 +668,21 @@ static int nv_rs_pm_suspend_alive(struct pci_dev *pdev,
         nv_rs_pci_revoke_bus_master_for_suspend(lease);
         nv_rs_gpu_pm_suspend_rollback(nv_rs_gpu_owner_state(owner));
         nv_rs_pci_put(lease);
-        /* Diagnose exactly what was proven. A true fence result means
-         * quiesce_function ran to completion: the COMMAND MASTER bit was cleared
-         * and read back, pending transactions were awaited, and DEVSTA TRPND reads
-         * clear. A false result proves NOTHING: the helper short-circuits while the
-         * worker is stopping/present, or one of those checks failed - and the void
-         * revoke helper above only ATTEMPTS pci_clear_master under the lease lock
-         * (no readback, no drain check), so its effect is unconfirmed. Never let
-         * the message claim more than the helpers provide. */
+        /* Diagnose exactly what was proven, for BOTH success modes of the fence
+         * helper: with the device attached, a true result means quiesce_function
+         * ran to completion (COMMAND MASTER bit cleared and read back, pending
+         * transactions awaited, DEVSTA TRPND clear); but quiesce_dma_context also
+         * reports success for a DISCONNECTED device without any of those checks
+         * (pci_adapter.c: pci_dev_is_disconnected -> error 0), and the owner
+         * wrapper collapses both into one bool. A false result proves nothing:
+         * the helper short-circuits while the worker is stopping/present, or one
+         * of the checks failed - and the void revoke helper above only ATTEMPTS
+         * pci_clear_master under the lease lock (no readback, no drain check), so
+         * its effect is unconfirmed. Never let the message claim more than the
+         * helpers provide. */
         const char *fence_state = dma_quiesced
-            ? "DMA fenced: bus-master clearing confirmed by readback, transactions drained"
-            : "DMA fence NOT verified (worker state or quiesce check failed); bus-master revocation ATTEMPTED WITHOUT confirmation - not contained";
+            ? "DMA fence succeeded (attached device: bus-master clearing confirmed by readback and transactions drained; a disconnected device succeeds without those checks)"
+            : "DMA fence NOT verified (worker state, quiesce check failed, or device removal); bus-master revocation ATTEMPTED WITHOUT confirmation - not contained";
         dev_err(&pdev->dev,
                 "Pascal runtime did not retire during PM suspend (stop err=%d); GPU left in D0; %s%s\n",
                 stop_err,
