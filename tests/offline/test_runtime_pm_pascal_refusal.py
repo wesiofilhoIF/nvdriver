@@ -55,6 +55,8 @@ PRELUDE = r"""
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <string.h>
+#include <stdarg.h>
 typedef uint32_t u32;
 #define EIO 5
 #define EBUSY 16
@@ -69,7 +71,21 @@ typedef uint32_t u32;
 #define NV_RS_PM_RESUME_RESTART_RUNTIME (1u << 1)
 #define NV_RS_PM_RESUME_FROM_SYSTEM (1u << 2)
 #define READ_ONCE(x) (x)
-#define dev_info(d, ...) ((void)(d), (void)snprintf(NULL, 0, __VA_ARGS__))
+/* Capture the last device message so scenarios can assert the diagnostic says
+ * exactly what the helpers proved - attempt versus confirmed containment. */
+static char g_last_msg[2048];
+static void nv_capture_msg(const char *fmt, ...)
+{
+    va_list ap;
+    va_start(ap, fmt);
+    (void)vsnprintf(g_last_msg, sizeof(g_last_msg), fmt, ap);
+    va_end(ap);
+}
+#define dev_info(d, fmt, ...) \
+    do { \
+        (void)(d); \
+        nv_capture_msg(fmt, ##__VA_ARGS__); \
+    } while (0)
 #define dev_err dev_info
 #define dev_warn dev_info
 struct device { int unused; };
@@ -278,6 +294,7 @@ static void reset(void)
     last_userd_lost = last_userd_verified = false;
     quiesce_fence_ok = true;
     stop_bounded_fails = false;
+    g_last_msg[0] = '\0';
     quarantine_value = NV_RS_PM_QUARANTINE_NONE;
     rt_decision = sys_decision = 1;
     stop_rc = save_error = set_power_error = enable_mem_error = bus_master_error = 0;
@@ -314,6 +331,10 @@ int main(void)
     assert(d3hot_calls == 0 && g_pdev.current_state == PCI_D0);
     assert(enable_mem_calls == 0 && restore_state_calls == 0 && gen_advances == 0);
     assert(device_enabled && pm_flags == 0);
+    /* The diagnostic claims only what the fence helper proved: with a verified
+     * fence, drain+readback are reported and nothing says "attempted". */
+    assert(strstr(g_last_msg, "transactions drained") != NULL);
+    assert(strstr(g_last_msg, "WITHOUT confirmation") == NULL);
 
     /* Runtime refusal with an UNVERIFIED fence: containment still runs (Bus Master is
      * revoked regardless), the state machine still rolls back, and the device still stays
@@ -324,6 +345,12 @@ int main(void)
     assert(nv_rs_pmops_runtime_suspend(&g_pdev.dev) == -EBUSY);
     assert(quiesce_calls == 1 && revoke_calls == 1 && !master_enabled && g_lease.revoked);
     assert(rollbacks == 1 && d3hot_calls == 0 && g_pdev.current_state == PCI_D0);
+    /* Unverified fence: the message must say NOT verified / attempted WITHOUT
+     * confirmation and the retained-backing caveat - never claim containment. */
+    assert(strstr(g_last_msg, "NOT verified") != NULL);
+    assert(strstr(g_last_msg, "ATTEMPTED WITHOUT confirmation") != NULL);
+    assert(strstr(g_last_msg, "retaining DMA backing until reboot") != NULL);
+    assert(strstr(g_last_msg, "transactions drained") == NULL);
 
     /* Happy path: a retired runtime suspends (Bus Master off, device disabled, state left
      * to the PCI core) and the next runtime resume powers back on and restores Bus Master.
@@ -381,6 +408,9 @@ int main(void)
     assert(userd_revokes == 1 && !last_userd_lost);
     assert(userd_ready == 0 && !last_userd_verified);
     assert(pm_flags == 0 && reconciles == 0);
+    /* Same honest diagnostic on the system path (verified fence by default). */
+    assert(strstr(g_last_msg, "transactions drained") != NULL);
+    assert(strstr(g_last_msg, "WITHOUT confirmation") == NULL);
 
     /* Control, partial entry failure on the system path: the flags stay recorded, so the
      * unwind predicate excludes it and nv_rs_pm_do_resume()'s full restore performs the

@@ -668,11 +668,21 @@ static int nv_rs_pm_suspend_alive(struct pci_dev *pdev,
         nv_rs_pci_revoke_bus_master_for_suspend(lease);
         nv_rs_gpu_pm_suspend_rollback(nv_rs_gpu_owner_state(owner));
         nv_rs_pci_put(lease);
+        /* Diagnose exactly what was proven. A true fence result means
+         * quiesce_function ran to completion: the COMMAND MASTER bit was cleared
+         * and read back, pending transactions were awaited, and DEVSTA TRPND reads
+         * clear. A false result proves NOTHING: the helper short-circuits while the
+         * worker is stopping/present, or one of those checks failed - and the void
+         * revoke helper above only ATTEMPTS pci_clear_master under the lease lock
+         * (no readback, no drain check), so its effect is unconfirmed. Never let
+         * the message claim more than the helpers provide. */
+        const char *fence_state = dma_quiesced
+            ? "DMA fenced: bus-master clearing confirmed by readback, transactions drained"
+            : "DMA fence NOT verified (worker state or quiesce check failed); bus-master revocation ATTEMPTED WITHOUT confirmation - not contained";
         dev_err(&pdev->dev,
-                "Pascal runtime did not retire during PM suspend (stop err=%d); DMA fence %s, "
-                "bus mastering revoked, GPU left in D0%s\n",
+                "Pascal runtime did not retire during PM suspend (stop err=%d); GPU left in D0; %s%s\n",
                 stop_err,
-                dma_quiesced ? "verified" : "UNVERIFIED",
+                fence_state,
                 dma_quiesced ? "" : "; retaining DMA backing until reboot");
         return -EIO;
     }
