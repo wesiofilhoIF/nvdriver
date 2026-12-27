@@ -127,18 +127,38 @@ fn retire_reset_fail_closed_regression() {
         rtos.snapshot = Some(Pwm([0xa0, 0x50, 0xa0, 0x3b]));
     }
     let lines = [0x7000u32, 0x2000, 0x7000, 0x2000, 0x7000, 0x2000, 0x7000];
-    let seed = |fault_word_index: Option<usize>, wrong_period: u32| {
+    // Every watched PWM word and VID line seeded WRONG (period/duty values deviating
+    // from the snapshot; VID OUT bits inverted so decoded code and pins differ), so a
+    // successful restore must visibly rewrite ALL of them and a failed reset must
+    // leave ALL of them untouched. fault_word_index injects a PRI fault marker on one
+    // VID register for phase 2.
+    let wrong_pwm = [0xc0u32, 0x60, 0xc0, 0x4b];
+    // Unique per-register seeds far outside any line-value class: gp100_guard::restore
+    // applies masked merges ((old & !mask) | (value & mask)), so exact-snapshot
+    // equality cannot be asserted against arbitrary seeds - instead every watched VID
+    // register must end DIFFERENT from its unique seed, proving the write landed
+    // whatever the per-register mask layout.
+    let seeded_vid = [
+        0x4000_0000u32,
+        0x4000_0111,
+        0x4000_0222,
+        0x4000_0333,
+        0x4000_0444,
+        0x4000_0555,
+        0x4000_0666,
+    ];
+    let seed = |fault_word_index: Option<usize>| {
         unsafe {
             fixture_mmio_disable();
             fixture_mmio_enable();
-            fixture_mmio_set(0x20340, wrong_period);
-            fixture_mmio_set(0x20344, 0x50);
-            fixture_mmio_set(0x20348, 0xa0);
-            fixture_mmio_set(0x2034c, 0x3b);
+            fixture_mmio_set(0x20340, wrong_pwm[0]);
+            fixture_mmio_set(0x20344, wrong_pwm[1]);
+            fixture_mmio_set(0x20348, wrong_pwm[2]);
+            fixture_mmio_set(0x2034c, wrong_pwm[3]);
             for (index, &register) in nv_rs_core::gpu::gp100_guard::VID_LINES.iter().enumerate() {
                 let value = match fault_word_index {
                     Some(faulty) if faulty == index => 0xbad0_0000,
-                    _ => lines[index],
+                    _ => seeded_vid[index],
                 };
                 fixture_mmio_set(u64::from(register), value);
             }
@@ -147,7 +167,7 @@ fn retire_reset_fail_closed_regression() {
 
     // Phase 1 - success control: the confirmed reset restores the rails (the seeded
     // wrong period word is overwritten back to the snapshot value).
-    seed(None, 0xb0);
+    seed(None);
     let writes_before = unsafe { fixture_mmio_writes() };
     {
         let rtos = rtos_storage.get();
@@ -166,13 +186,35 @@ fn retire_reset_fail_closed_regression() {
         Some(0xa0),
         "control: the snapshot period word was restored over the seeded wrong value"
     );
+    // Full write coverage on the success control: every VID line register ends
+    // different from its unique seed and every remaining PWM word differs from its
+    // seeded wrong value. Mock limits documented: gp100_guard::restore applies masked
+    // merges ((old & !mask) | (value & mask)), so exact-snapshot equality against
+    // arbitrary seeds is not assertable at register level; and the emulated registers
+    // have no VID pin-follow behavior, so internal pins_after verification may record
+    // a mismatch (RESTORE notes) even though every written value landed.
+    for (index, &register) in nv_rs_core::gpu::gp100_guard::VID_LINES.iter().enumerate() {
+        assert_ne!(
+            guard.read(register).ok(),
+            Some(seeded_vid[index]),
+            "control: every VID line register was rewritten over its unique seed"
+        );
+    }
+    for (register, seeded) in [(0x20344u32, wrong_pwm[1]), (0x20348, wrong_pwm[2]), (0x2034c, wrong_pwm[3])]
+    {
+        assert_ne!(
+            guard.read(register).ok(),
+            Some(seeded),
+            "control: every PWM word was rewritten over its seeded wrong value"
+        );
+    }
 
     // Phase 2 - invalid readback CONTENT under a confirmed reset: one VID line
     // register answers a PRI fault word; the best-effort rail restore must still
     // complete (records its failures internally via the RESTORE notes) without
     // corrupting the settled state. Mock-level limit: the note payloads themselves
     // are not readable across modules here.
-    seed(Some(1), 0xb0);
+    seed(Some(1));
     {
         let rtos = rtos_storage.get();
         rtos.running = true;
@@ -185,7 +227,7 @@ fn retire_reset_fail_closed_regression() {
     // Phase 3 - FAIL-Closed (the fixed behaviour): the reset is unconfirmed, so the
     // rails are NOT touched - the seeded wrong period word survives - `running` is
     // preserved, and the uncertain state is latched through the safety-fault path.
-    seed(None, 0xb0);
+    seed(None);
     // Arm AFTER the seed: fixture_mmio_disable() inside seed() would clear the knob.
     unsafe { fixture_mmio_fail_read(0x200) };
     {
@@ -201,10 +243,25 @@ fn retire_reset_fail_closed_regression() {
     }
     assert_eq!(
         guard.read(0x20340).ok(),
-        Some(0xb0),
+        Some(wrong_pwm[0]),
         "FAIL-CLOSED: no rail write lands after an unconfirmed reset (pre-fix baseline \
          wrote the snapshot value here - the bug this test now forbids)"
     );
+    for (register, seeded) in [(0x20344u32, wrong_pwm[1]), (0x20348, wrong_pwm[2]), (0x2034c, wrong_pwm[3])]
+    {
+        assert_eq!(
+            guard.read(register).ok(),
+            Some(seeded),
+            "FAIL-CLOSED: every PWM word survived untouched after the failed reset"
+        );
+    }
+    for (index, &register) in nv_rs_core::gpu::gp100_guard::VID_LINES.iter().enumerate() {
+        assert_eq!(
+            guard.read(register).ok(),
+            Some(seeded_vid[index]),
+            "FAIL-CLOSED: every VID line survived untouched after the failed reset"
+        );
+    }
     assert!(
         rtos_storage.get().safety_fault,
         "the uncertain state is latched (safety-fault reason 8) - reporting, never protection"
