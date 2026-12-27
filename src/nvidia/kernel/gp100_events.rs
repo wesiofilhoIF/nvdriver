@@ -876,30 +876,6 @@ pub(crate) fn take_pending_generation(
     take_pending_checked(gpu, on, pending, generation, || {})
 }
 
-/// Compatibility snapshot for callers that pass a bare slot without a generation (the Gv100
-/// table in `ga10x_events`). A reference into the GP100 table is checked against its per-slot
-/// generation; other slots read the GPU after the swap and check `on` again after it.
-pub(crate) fn take_pending(
-    gpu: &AtomicU32,
-    on: &AtomicBool,
-    pending: &AtomicU32,
-) -> Option<(u32, u32)> {
-    for e in GP100.0.iter() {
-        if core::ptr::eq(&e.gpu, gpu) {
-            return take_pending_generation(gpu, on, pending, &e.generation);
-        }
-    }
-    let p = pending.swap(0, Ordering::AcqRel);
-    if p == 0 || !on.load(Ordering::Acquire) {
-        return None;
-    }
-    let gpu = gpu.load(Ordering::Acquire);
-    if !on.load(Ordering::Acquire) {
-        return None;
-    }
-    Some((gpu, p))
-}
-
 pub(crate) fn retry(post_now: &mut dyn FnMut(u32, u32)) {
     for e in GP100.0.iter() {
         if e.pci().is_null() {

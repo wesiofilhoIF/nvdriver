@@ -2251,11 +2251,12 @@ pub(crate) fn retry(
     }
     for cell in GV100.0.iter() {
         let e = unsafe { &*cell.get() };
-        if e.pci.load(Ordering::Acquire).is_null() {
+        if e.pci.load(Ordering::Acquire).is_null() || !e.on.load(Ordering::Acquire) {
             continue;
         }
-        if let Some((gpu, p)) = crate::gp100_events::take_pending(&e.gpu, &e.on, &e.pending) {
-            post_now(gpu, p);
+        let p = e.pending.swap(0, Ordering::AcqRel);
+        if p != 0 {
+            post_now(e.gpu.load(Ordering::Acquire), p);
             e.posts.fetch_add(1, Ordering::Relaxed);
         }
     }
