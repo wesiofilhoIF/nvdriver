@@ -37,6 +37,133 @@ unsafe extern "C" {
     fn fixture_pci_close(value: *mut core::ffi::c_void) -> i32;
 }
 
+/// CHARACTERIZATION of audited defect F1 (gp100_pmu.rs:1826-1832) against REAL
+/// production code over emulated IO - NOT an endorsement of the behaviour and NOT
+/// a regression expectation: `retire_reset_and_restore` retires the guard, runs
+/// the real `reset_pmu`, and when the reset FAILS it keeps `running` set, still
+/// reaches the best-effort rail step (a documented no-op while the boot snapshot
+/// is unset on a freshly allocated Rtos), and records nothing about the failure.
+/// Phase 1 is the control positive proving the assertions pin the failure branch
+/// specifically; phase 2 injects the fault through the register fixture (every
+/// PMC_ENABLE read fails) so the real error path runs. Any future fix MUST update
+/// phase 2 BY DESIGN - the comments carry the defect reference so the evidence
+/// cannot drift into silence. Nothing here touches hardware: every read/write
+/// lands in the dma-mock emulation. Clock/rail safety questions remain explicitly
+/// unproven offline; latch/gating is never thermal protection.
+#[test]
+fn retire_reset_failed_injection_characterization() {
+    use super::super::{reset_pmu};
+    unsafe extern "C" {
+        fn fixture_pci_create() -> *mut core::ffi::c_void;
+        fn fixture_pci_close(value: *mut core::ffi::c_void) -> i32;
+        fn fixture_mmio_enable();
+        fn fixture_mmio_disable();
+        fn fixture_mmio_set(offset: u64, value: u32);
+        fn fixture_mmio_fail_read(offset: u64);
+        fn fixture_mmio_writes() -> u64;
+    }
+    unsafe extern "C" fn noop_destroy(_: *mut c_void) {}
+    unsafe extern "C" fn noop_retry(_: *mut c_void) {}
+    unsafe extern "C" fn ok_lock(_: *mut c_void) -> i32 {
+        0
+    }
+    unsafe extern "C" fn noop_unlock(_: *mut c_void) {}
+
+    let token = unsafe { fixture_pci_create() };
+    assert!(!token.is_null());
+    unsafe {
+        fixture_mmio_disable();
+        fixture_mmio_enable();
+        fixture_mmio_set(0x200, 0x0000_2100);
+    }
+    let info = crate::gpu::ProbeInfo {
+        vendor: 0x10de,
+        device: 0x1c20,
+        subvendor: 0x10de,
+        subdevice: 0x1c20,
+        boot0: 0x1360_00a1,
+        boot1: 0,
+        boot42: 0x1360_0000,
+    };
+    let mut storage = core::mem::MaybeUninit::uninit();
+    let gpu = storage.as_mut_ptr();
+    // SAFETY: serialized kernel-unit process; `gpu` stays live until release below.
+    let prepared = unsafe {
+        crate::gpu::nv_rs_gpu_prepare_owned(
+            token,
+            &info,
+            gpu,
+            token,
+            Some(noop_destroy),
+            Some(noop_retry),
+            Some(ok_lock),
+            Some(noop_unlock),
+        )
+    };
+    assert_eq!(prepared, 0, "prepare_owned must accept the fixture token");
+    assert_eq!(unsafe { crate::gpu::nv_rs_gpu_set_probe_identity(gpu, 0, 1, 0, 0, 0) }, 0);
+    // SAFETY: `gpu` was initialized by prepare_owned above.
+    let lease = unsafe { crate::gpu::GpuLease::acquire_pinned(gpu) }.expect("acquire test GPU lease");
+    // SAFETY: as above; this serialized process owns the storage.
+    let mut guard = unsafe { lease.lock_register_io() }.expect("lock_register_io");
+
+    let mut rtos_storage = match RtosStorage::allocate(
+        token,
+        &synthetic_wpr_image(0x5e00),
+        0x4000_0000,
+    ) {
+        Ok(storage) => storage,
+        Err(error) => panic!("allocation failed: {error}"),
+    };
+
+    // Phase 1 - control positive: no injection, the real reset succeeds.
+    let writes_before = unsafe { fixture_mmio_writes() };
+    {
+        let rtos = rtos_storage.get();
+        rtos.running = true; // pre-set: the assertion must have teeth
+        // SAFETY: production private method of Rtos; disjoint borrows owned here.
+        rtos.retire_reset_and_restore(&mut guard);
+        assert!(!rtos.running, "control: a successful real reset clears running");
+    }
+    assert!(
+        unsafe { fixture_mmio_writes() } > writes_before,
+        "control: the real reset sequence wrote emulated registers"
+    );
+
+    // Phase 2 - injection (defect F1 characterization): every PMC_ENABLE read
+    // fails, so the REAL reset_pmu propagates its error; retire_reset_and_restore
+    // keeps running=true and logs nothing about the failure.
+    unsafe { fixture_mmio_fail_read(0x200) };
+    assert!(
+        guard.read(0x200).is_err(),
+        "the injection must actually fail reads"
+    );
+    let rt_inj = reset_pmu(&mut guard);
+    assert!(rt_inj.is_err(), "the injected fault must reach the real reset_pmu");
+    {
+        let rtos = rtos_storage.get();
+        rtos.running = true;
+        // SAFETY: production private method of Rtos; disjoint borrows owned here.
+        rtos.retire_reset_and_restore(&mut guard);
+        assert!(
+            rtos.running,
+            "CHARACTERIZATION defect F1: the failed real reset leaves running set \
+             and silent - a future fix must change this assertion by design"
+        );
+    }
+
+    drop(rtos_storage);
+    drop(guard);
+    drop(lease);
+    // SAFETY: releases the prepared storage after the lease, then the fixtures.
+    unsafe {
+        crate::gpu::nv_rs_gpu_release_driver(gpu);
+        fixture_mmio_disable();
+        let _ = fixture_pci_close(token);
+    }
+}
+
+
 /// The composed minimum WPR image `pmu_boot_vector` accepts - the same layout pinned by the
 /// core test `boot_vector_comes_from_the_pmu_header` (nv_rs_core::gpu::gp100_rtos): falcon
 /// entries terminated by `u32::MAX`, the id==0 entry naming its LSB header whose word 4 after
@@ -139,6 +266,7 @@ fn lease_guard_reaches_the_emulated_registers() {
         fn fixture_mmio_enable();
         fn fixture_mmio_disable();
         fn fixture_mmio_set(offset: u64, value: u32);
+        fn fixture_mmio_fail_read(offset: u64);
     }
     unsafe extern "C" fn noop_destroy(_: *mut c_void) {}
     unsafe extern "C" fn noop_retry(_: *mut c_void) {}
