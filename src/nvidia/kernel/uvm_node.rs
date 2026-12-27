@@ -25656,6 +25656,7 @@ mod tests {
                 gpu_cacheable: false,
                 kernel_mapped: false,
                 shared: false,
+                spilled: false,
                 pte_kind: 0,
             },
         );

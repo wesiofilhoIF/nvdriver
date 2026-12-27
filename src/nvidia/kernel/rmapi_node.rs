@@ -20360,7 +20360,7 @@ mod kernel_status_tests {
 mod gp100_safety_fault_tests {
     use super::{
         add_test_gpu, gp100_set_safety_fault, lock_test_engine_pool, nv_rs_rmapi_execute,
-        test_rmapi_node, RmapiWrite, TEST_PCI_GPU_ID,
+        test_rmapi_node, RmapiWrite,
     };
     use core::ffi::c_void;
     use nv_rs_core::rmapi::{escape, status};
@@ -20378,12 +20378,13 @@ mod gp100_safety_fault_tests {
             );
             fn fixture_pci_create() -> *mut c_void;
             fn fixture_pci_close(pci: *mut c_void) -> i32;
+            safe fn nv_rs_test_pci_gpu_id_set(gpu_id: u32);
         }
 
         struct Guard(*mut c_void);
         impl Drop for Guard {
             fn drop(&mut self) {
-                TEST_PCI_GPU_ID.with(|cell| cell.set(None));
+                nv_rs_test_pci_gpu_id_set(u32::MAX);
                 // SAFETY: the test holds `lock_test_engine_pool` and owns the fixture handle.
                 unsafe {
                     let _ = fixture_pci_close(self.0);
@@ -20406,7 +20407,7 @@ mod gp100_safety_fault_tests {
 
         let test_node = test_rmapi_node();
         let gpu_id = add_test_gpu(test_node.node, 7, 0x15f8, 0x1300_00a1);
-        TEST_PCI_GPU_ID.with(|cell| cell.set(Some(gpu_id)));
+        nv_rs_test_pci_gpu_id_set(gpu_id);
         // SAFETY: exclusive test access to `test_node`.
         unsafe { (*test_node.node).gpu_open(0).unwrap() };
 
