@@ -335,7 +335,10 @@ int main(void)
      * fence, drain+readback are reported (plus the disconnected-device caveat)
      * and nothing says "attempted". */
     assert(strstr(g_last_msg, "transactions drained") != NULL);
+    assert(strstr(g_last_msg, "succeeds without those checks") != NULL); /* the disconnected-device caveat must be present in the success text */
     assert(strstr(g_last_msg, "WITHOUT confirmation") == NULL);
+    assert(strstr(g_last_msg, "left in D0") == NULL); /* no unproven power-state claim */
+    assert(strstr(g_last_msg, "not contained") == NULL); /* never claim physical absence of containment */
 
     /* Runtime refusal with an UNVERIFIED fence: containment still runs (Bus Master is
      * revoked regardless), the state machine still rolls back, and the device still stays
@@ -350,8 +353,12 @@ int main(void)
      * confirmation and the retained-backing caveat - never claim containment. */
     assert(strstr(g_last_msg, "NOT verified") != NULL);
     assert(strstr(g_last_msg, "ATTEMPTED WITHOUT confirmation") != NULL);
+    assert(strstr(g_last_msg, "DMA containment unconfirmed") != NULL); /* indeterminate state must read as unconfirmed containment */
     assert(strstr(g_last_msg, "retaining DMA backing until reboot") != NULL);
     assert(strstr(g_last_msg, "transactions drained") == NULL);
+    assert(strstr(g_last_msg, "not contained") == NULL); /* never claim physical absence of containment */
+    assert(strstr(g_last_msg, "left in D0") == NULL); /* no unproven power-state claim */
+    assert(strstr(g_last_msg, "refused before any D3hot transition") != NULL); /* the path fact that IS provable must be stated */
 
     /* Happy path: a retired runtime suspends (Bus Master off, device disabled, state left
      * to the PCI core) and the next runtime resume powers back on and restores Bus Master.
@@ -411,7 +418,11 @@ int main(void)
     assert(pm_flags == 0 && reconciles == 0);
     /* Same honest diagnostic on the system path (verified fence by default). */
     assert(strstr(g_last_msg, "transactions drained") != NULL);
+    assert(strstr(g_last_msg, "succeeds without those checks") != NULL);
     assert(strstr(g_last_msg, "WITHOUT confirmation") == NULL);
+    assert(strstr(g_last_msg, "left in D0") == NULL);
+    assert(strstr(g_last_msg, "not contained") == NULL);
+    assert(strstr(g_last_msg, "refused before any D3hot transition") != NULL);
 
     /* Control, partial entry failure on the system path: the flags stay recorded, so the
      * unwind predicate excludes it and nv_rs_pm_do_resume()'s full restore performs the

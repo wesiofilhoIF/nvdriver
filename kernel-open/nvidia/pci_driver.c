@@ -676,15 +676,19 @@ static int nv_rs_pm_suspend_alive(struct pci_dev *pdev,
          * (pci_adapter.c: pci_dev_is_disconnected -> error 0), and the owner
          * wrapper collapses both into one bool. A false result proves nothing:
          * the helper short-circuits while the worker is stopping/present, or one
-         * of the checks failed - and the void revoke helper above only ATTEMPTS
-         * pci_clear_master under the lease lock (no readback, no drain check), so
-         * its effect is unconfirmed. Never let the message claim more than the
-         * helpers provide. */
+         * of the checks failed, or the device was removed (p->removed also makes
+         * the revoke helper skip pci_clear_master) - and the void revoke helper
+         * above only ATTEMPTS pci_clear_master under the lease lock (no readback,
+         * no drain check), so its effect is unconfirmed either way. Never claim a
+         * power-state outcome ("left in D0") that a concurrent removal could
+         * invalidate, and never claim physical absence of containment: an
+         * unverified fence leaves containment UNCONFIRMED, not disproven. */
         const char *fence_state = dma_quiesced
-            ? "DMA fence succeeded (attached device: bus-master clearing confirmed by readback and transactions drained; a disconnected device succeeds without those checks)"
-            : "DMA fence NOT verified (worker state, quiesce check failed, or device removal); bus-master revocation ATTEMPTED WITHOUT confirmation - not contained";
+            ? "DMA fence returned success (for an attached device that means bus-master clearing confirmed by readback and transactions drained; for a disconnected device it succeeds without those checks)"
+            : "DMA fence NOT verified (worker state, quiesce check failed, or device removal); bus-master revocation ATTEMPTED WITHOUT confirmation - DMA containment unconfirmed";
         dev_err(&pdev->dev,
-                "Pascal runtime did not retire during PM suspend (stop err=%d); GPU left in D0; %s%s\n",
+                "Pascal runtime did not retire during PM suspend (stop err=%d); "
+                "suspend refused before any D3hot transition; %s%s\n",
                 stop_err,
                 fence_state,
                 dma_quiesced ? "" : "; retaining DMA backing until reboot");
