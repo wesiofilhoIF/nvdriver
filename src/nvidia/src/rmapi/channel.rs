@@ -7708,9 +7708,9 @@ mod unit_tests {
                 in_use: false,
                 schedule_pending: SchedulePending::None,
                 mmu_fault: None,
-            compute_preemption: ComputePreemptMode::Wfi,
-            compute_preemption_unverified: false,
-            compute_preemption_restore_pending: false,
+                compute_preemption: ComputePreemptMode::Wfi,
+                compute_preemption_unverified: false,
+                compute_preemption_restore_pending: false,
             });
             let c_slot = table.channels.alloc_slot().unwrap();
             table.channels[c_slot] = Some(Channel {
@@ -8560,9 +8560,9 @@ mod unit_tests {
                 in_use: true,
                 schedule_pending: SchedulePending::None,
                 mmu_fault: None,
-            compute_preemption: ComputePreemptMode::Wfi,
-            compute_preemption_unverified: false,
-            compute_preemption_restore_pending: false,
+                compute_preemption: ComputePreemptMode::Wfi,
+                compute_preemption_unverified: false,
+                compute_preemption_restore_pending: false,
             });
             let c_slot = table.channels.alloc_slot().unwrap();
             table.channels[c_slot] = Some(Channel {
@@ -9466,9 +9466,9 @@ mod unit_tests {
                 in_use: true,
                 schedule_pending: SchedulePending::None,
                 mmu_fault: None,
-            compute_preemption: ComputePreemptMode::Wfi,
-            compute_preemption_unverified: false,
-            compute_preemption_restore_pending: false,
+                compute_preemption: ComputePreemptMode::Wfi,
+                compute_preemption_unverified: false,
+                compute_preemption_restore_pending: false,
             });
             for (handle, id) in [(0xc56f_0001u32, 7u32), (0xc56f_0002, 8)] {
                 let slot = table.channels.alloc_slot().unwrap();

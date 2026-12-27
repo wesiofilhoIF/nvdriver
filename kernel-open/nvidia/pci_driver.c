@@ -648,8 +648,18 @@ static int nv_rs_pm_suspend_alive(struct pci_dev *pdev,
     stop_err = nv_rs_gpu_owner_runtime_stop(owner);
     if (!nv_rs_gpu_owner_gp107_runtime_retired(owner)) {
         /* The signed Pascal runtime did not retire: its firmware and DMA stay
-         * owned and the device must not enter D3hot. */
+         * owned and the device must not enter D3hot. Stock's dynamic-power
+         * wrapper (nv.c:4861-4922, rm_transition_dynamic_power in
+         * nv-kernel.o_binary) returns the transition error and leaves the GPU
+         * powered; it never forces a low-power state on failure. The begin
+         * functions already recorded the suspended flags before any power
+         * change, so roll them back here: the caller's resume rollback then
+         * sees an active machine and is a no-op instead of running
+         * nv_rs_pm_power_on_and_verify(), whose unretired-Pascal guard would
+         * push this still-owned device into D3hot with Bus Master disabled
+         * although suspend refused entry and the DMA drain was never proven. */
         dev_warn(&pdev->dev, "Pascal runtime did not retire during PM suspend\n");
+        nv_rs_gpu_pm_suspend_rollback(nv_rs_gpu_owner_state(owner));
         nv_rs_pci_put(lease);
         return -EIO;
     }

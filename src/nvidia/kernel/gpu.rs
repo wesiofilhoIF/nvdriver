@@ -4289,6 +4289,37 @@ mod pm_tests {
     }
 
     #[test]
+    fn rtd3_refused_entry_rolls_back_so_the_resume_rollback_is_a_noop() {
+        let pm = PmState::new();
+        // A performed runtime suspend records the flags BEFORE hardware enters D3hot.
+        assert_eq!(
+            pm.runtime_suspend(1, true),
+            Ok(RuntimeSuspendDecision::Perform)
+        );
+        assert!(pm.is_runtime_suspended());
+        // A refused entry (signed Pascal runtime did not retire; stock returns the
+        // transition error and leaves the GPU powered) must forget the transition:
+        // otherwise the PCI adapter's resume rollback treats the GPU as suspended
+        // and runs power-on/verify against a device that never left D0, whose
+        // unretired-Pascal guard then forces D3hot on still-owned hardware.
+        pm.rollback_suspend();
+        assert!(!pm.is_runtime_suspended());
+        assert_eq!(pm.flags(), 0);
+        assert_eq!(pm.begin_runtime_resume(), RuntimeResumeDecision::Noop);
+        // The next suspend still performs, and its resume restores the saved engines.
+        assert_eq!(
+            pm.runtime_suspend(1, true),
+            Ok(RuntimeSuspendDecision::Perform)
+        );
+        assert_eq!(
+            pm.begin_runtime_resume(),
+            RuntimeResumeDecision::Perform {
+                restart_runtime: true
+            }
+        );
+    }
+
+    #[test]
     fn system_suspend_overrides_rtd3_runtime_suspend() {
         let pm = PmState::new();
         assert_eq!(

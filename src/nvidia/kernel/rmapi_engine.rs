@@ -8907,10 +8907,7 @@ impl LiveEngine {
     /// preempt (`0x2638`) and verifying preempt completion before re-enabling scheduling.
     fn retry_one_rc_sched_restore(&mut self, rl: u32) {
         let bit = 1u32 << (rl & 31);
-        if self.scrub_ce.unissued_preempt & bit != 0 && !self.issue_rc_preempt(bit) {
-            return;
-        }
-        if !self.rc_preempt_complete(bit) {
+        if !self.rc_preempt_verified_for_release(bit) {
             return;
         }
         let mut io = self.scrub_ce_io(None);
@@ -9264,6 +9261,20 @@ impl LiveEngine {
         true
     }
 
+    /// The shared release rule for a journaled RC `SCHED_DISABLE` hold: reissue any
+    /// unissued runlist preempt (`0x2638`) and confirm completion before scheduling on
+    /// the runlist is restored or the hold is dropped. This is the original stop-runlist
+    /// order (`analysis/closed-driver-580/fifo.md`: `_nv028101rm` writes `0x2638` and
+    /// `_nv028344rm` polls it until clear; enabling `0x2630` again comes last), so a
+    /// preempt that timed out, lost its write, or cannot be read keeps the hold journalled
+    /// for the background reclaim retry instead of resuming an unconfirmed runlist.
+    fn rc_preempt_verified_for_release(&mut self, bit: u32) -> bool {
+        if self.scrub_ce.unissued_preempt & bit != 0 && !self.issue_rc_preempt(bit) {
+            return false;
+        }
+        self.rc_preempt_complete(bit)
+    }
+
     #[inline(never)]
     fn wait_runlist_preempt(&self, mask: u32) -> bool {
         nv_rs_core::gpu::bar0_poll::poll_until_checked(
@@ -9397,7 +9408,8 @@ impl LiveEngine {
         disabled && restored
     }
 
-    /// Teardown only. Low byte: drain (1), unbind (2), or GR idle (4).
+    /// Teardown only. Low byte: drain (1), unbind (2), GR idle (4), or the final
+    /// FIFO-pending sweep in `deactivate` (8).
     /// Bit 8 confirms the pulse. Bits 9/10/11/12 flag an unconfirmed TSG,
     /// runlist preempt, CCSR unbind or scheduler restore. Bits 31:16 are updates.
     #[inline(never)]
@@ -9765,7 +9777,16 @@ impl LiveEngine {
                 let mut pending = true;
                 for _ in 0..50_000 {
                     let v = self.rd32(TSG_PREEMPT_REG);
-                    if v == u32::MAX || v & (1 << 20) == 0 {
+                    // GP100: a failed read is never evidence that the group left the engine
+                    // (`fifo_pending_flags` fail-closed rule), so keep polling until the bounded
+                    // loop expires and let the runlist preempt plus the final FIFO sweep below
+                    // see the unconfirmed group. Other arches keep the historical treatment.
+                    let clear = if gp100 {
+                        v != u32::MAX && v & (1 << 20) == 0
+                    } else {
+                        v == u32::MAX || v & (1 << 20) == 0
+                    };
+                    if clear {
                         pending = false;
                         break;
                     }
@@ -9952,6 +9973,20 @@ impl LiveEngine {
             gr_idle_clean = nv_rs_core::gpu::gr_golden::wait_gr_idle(self) == NvStatus::OK;
             if verified && !gr_idle_clean && gp100 && self.reset_gp100_channel_hardware(4) {
                 gr_idle_clean = nv_rs_core::gpu::gr_golden::wait_gr_idle(self) == NvStatus::OK;
+            }
+            // GP100 final sweep: the scheduler-level drain above never reads
+            // TSG_PREEMPT.PENDING or the per-runlist NV_PFIFO pending bits, so a channel left
+            // hung by a killed client can clear its 0x2638 runlist-preempt bits while the FIFO
+            // still reports pending work (the case `reset_gp100_channel_hardware` exists for).
+            // Require the full `fifo_pending_flags` sweep — proven through a confirmed
+            // channel-hardware reset when anything is pending — before accepting quiescence,
+            // so an unconfirmed GPU latches `pt_quiescence_unconfirmed` instead of retiring
+            // into suspend with engines still holding work.
+            if gp100 && runlist_clean && gr_idle_clean
+                && self.fifo_pending_flags(self.used_runlists) != 0
+            {
+                gr_idle_clean = self.reset_gp100_channel_hardware(8)
+                    && nv_rs_core::gpu::gr_golden::wait_gr_idle(self) == NvStatus::OK;
             }
         }
         runlist_clean &= scheduler_clean && channels_clean;
@@ -15212,6 +15247,13 @@ impl LiveEnginePool {
                             && (eng.scrub_ce.active || eng.scrub_ce.retire_pending);
                         let uvm_busy = !eng.uvm_rl_entries[rl as usize].is_empty();
                         if scrub_busy || uvm_busy || runlists.has_client_entries(gid, rl) {
+                            continue;
+                        }
+                        // Releasing this hold resumes (or stops withholding) scheduling on
+                        // the runlist, so it follows the shared release rule: reissue any
+                        // unissued preempt and verify completion first. While unconfirmed the
+                        // hold stays journalled for the background reclaim retry.
+                        if !eng.rc_preempt_verified_for_release(bit) {
                             continue;
                         }
                         // While CE hardware is dirty after an unconfirmed topology switch,
@@ -34555,7 +34597,7 @@ mod tests {
                 let eng = &mut pool.engines[0];
                 eng.irq_ctx_slot = 0;
                 assert_eq!(
-                    eng.activate_legacy(gpu_id, pci, gp106, 0x1000, 0x1_0000_0000, false),
+                    eng.activate_legacy(gpu_id, pci, gp106, 0x1000, 0x1_0000_0000, false, None, None),
                     Ok(())
                 );
                 assert!(eng.irq_armed);
@@ -34672,7 +34714,7 @@ mod tests {
                 let slot = &mut pool.engines[0];
                 slot.irq_ctx_slot = 0;
                 assert_eq!(
-                    slot.activate_legacy(gpu_id, pci, gp106, 0x1000, 0x1_0000_0000, false),
+                    slot.activate_legacy(gpu_id, pci, gp106, 0x1000, 0x1_0000_0000, false, None, None),
                     Ok(())
                 );
                 assert!(slot.irq_armed);
@@ -35160,7 +35202,7 @@ mod tests {
             // SAFETY: fail `mask_all` readback on `0x144` during `activate_legacy`.
             unsafe { fixture_gsp_read_fails_once(0x144, -5) };
             assert_eq!(
-                pascal_eng.activate_legacy(0x7789, pci, gp106, 0x1000, 0x1_0000_0000, false),
+                pascal_eng.activate_legacy(0x7789, pci, gp106, 0x1000, 0x1_0000_0000, false, None, None),
                 Ok(())
             );
             assert!(!pascal_eng.irq_armed);
@@ -35188,7 +35230,7 @@ mod tests {
             let mut pascal_eng2 = LiveEngine::new();
             pascal_eng2.irq_ctx_slot = 0;
             assert_eq!(
-                pascal_eng2.activate_legacy(0x778a, pci, gp106, 0x1000, 0x1_0000_0000, false),
+                pascal_eng2.activate_legacy(0x778a, pci, gp106, 0x1000, 0x1_0000_0000, false, None, None),
                 Ok(())
             );
             assert!(pascal_eng2.irq_armed);
@@ -35225,7 +35267,7 @@ mod tests {
             let mut pascal_eng3 = LiveEngine::new();
             pascal_eng3.irq_ctx_slot = 0;
             assert_eq!(
-                pascal_eng3.activate_legacy(0x778b, pci, gp106, 0x1000, 0x1_0000_0000, false),
+                pascal_eng3.activate_legacy(0x778b, pci, gp106, 0x1000, 0x1_0000_0000, false, None, None),
                 Ok(())
             );
             assert!(pascal_eng3.irq_armed);
@@ -35487,6 +35529,147 @@ mod tests {
             assert_eq!(mock.with(|m| m.plain_regs[&SCHED_DISABLE_REG]), 0);
             assert!(mock.with(|m| m.reg_writes.contains(&(RUNLIST_PREEMPT_REG, 1))));
         }
+    }
+
+    /// The CE-topology reconciliation may only release a journaled RC `SCHED_DISABLE`
+    /// hold after the runlist preempt is verified (the original stop-runlist order and
+    /// `retry_one_rc_sched_restore`): an unissued preempt is reissued first, and a busy
+    /// `0x2638` / pending FIFO keeps the hold journalled for the background reclaim.
+    #[test]
+    fn ce_topology_reconcile_keeps_sched_hold_until_runlist_preempt_confirmed() {
+        struct DummyRunlists;
+        impl RunlistOwner for DummyRunlists {
+            fn submit_runlist(&self, _engine: &mut dyn Engine, _gpu: u32, _rl: u32) -> NvStatus {
+                status::OK
+            }
+        }
+        let mock = MockPraminGuard::install();
+        let mut pool = LiveEnginePool::new();
+        let eng = &mut pool.engines[0];
+        eng.active = true;
+        eng.nvlink_ready = true;
+        eng.gpu_id = 7;
+        eng.pci = mock.pci();
+        eng.arch_mode = EngineArchMode::VoltaGv100;
+        // Idle runlist 2 with a journaled hold whose preempt was never confirmed.
+        eng.scrub_ce.pending_sched_restore_mask = 1 << 2;
+        eng.scrub_ce.pending_sched_orig_mask = 0;
+        eng.scrub_ce.unissued_preempt = 1 << 2;
+        mock.with(|m| {
+            m.latching_regs.push(SCHED_DISABLE_REG);
+            m.plain_regs.insert(SCHED_DISABLE_REG, 1 << 2);
+            m.plain_regs.insert(RUNLIST_PREEMPT_REG, 1 << 2);
+        });
+        let runlists = DummyRunlists;
+        // Preempt still busy: reconcile must not release the hold nor blind-write the
+        // preempt trigger; the runlist stays paused under RC recovery ownership.
+        pool.retry_pending_ce_topology(&runlists, &mut |_| {});
+        assert_eq!(pool.engines[0].scrub_ce.pending_sched_restore_mask, 1 << 2);
+        assert_eq!(pool.engines[0].scrub_ce.unissued_preempt, 1 << 2);
+        assert!(!mock.with(|m| m.reg_writes.contains(&(RUNLIST_PREEMPT_REG, 1 << 2))));
+        // Once 0x2638 reads clear, reconcile reissues the preempt, confirms completion and
+        // releases the hold through the verified restore.
+        mock.with(|m| {
+            m.plain_regs.insert(RUNLIST_PREEMPT_REG, 0);
+        });
+        pool.retry_pending_ce_topology(&runlists, &mut |_| {});
+        assert_eq!(pool.engines[0].scrub_ce.pending_sched_restore_mask, 0);
+        assert_eq!(pool.engines[0].scrub_ce.pending_sched_orig_mask, 0);
+        assert_eq!(pool.engines[0].scrub_ce.unissued_preempt, 0);
+        assert!(mock.with(|m| m.reg_writes.contains(&(RUNLIST_PREEMPT_REG, 1 << 2))));
+    }
+
+    /// The same verification gates the `ce_topo_hw_dirty` asynchronous-CE release: while
+    /// the preempt is unconfirmed the hold survives even though the disable bit reads set
+    /// (the pre-fix shortcut released it there and let the topology switch re-enable the
+    /// runlist without any preempt confirmation).
+    #[test]
+    fn ce_topology_reconcile_gates_async_ce_hold_release_on_preempt_too() {
+        struct DummyRunlists;
+        impl RunlistOwner for DummyRunlists {
+            fn submit_runlist(&self, _engine: &mut dyn Engine, _gpu: u32, _rl: u32) -> NvStatus {
+                status::OK
+            }
+        }
+        let mock = MockPraminGuard::install();
+        let mut pool = LiveEnginePool::new();
+        let eng = &mut pool.engines[0];
+        eng.active = true;
+        eng.nvlink_ready = true;
+        eng.gpu_id = 7;
+        eng.pci = mock.pci();
+        eng.arch_mode = EngineArchMode::VoltaGv100;
+        eng.ce_topo_hw_dirty = true;
+        // Async CE runlist 6 hold with an unconfirmed preempt.
+        eng.scrub_ce.pending_sched_restore_mask = 1 << 6;
+        eng.scrub_ce.pending_sched_orig_mask = 0;
+        eng.scrub_ce.unissued_preempt = 1 << 6;
+        mock.with(|m| {
+            m.latching_regs.push(SCHED_DISABLE_REG);
+            m.plain_regs.insert(SCHED_DISABLE_REG, 1 << 6);
+            m.plain_regs.insert(RUNLIST_PREEMPT_REG, 1 << 6);
+        });
+        let runlists = DummyRunlists;
+        pool.retry_pending_ce_topology(&runlists, &mut |_| {});
+        assert_eq!(pool.engines[0].scrub_ce.pending_sched_restore_mask, 1 << 6);
+        assert_eq!(pool.engines[0].scrub_ce.unissued_preempt, 1 << 6);
+        mock.with(|m| {
+            m.plain_regs.insert(RUNLIST_PREEMPT_REG, 0);
+        });
+        pool.retry_pending_ce_topology(&runlists, &mut |_| {});
+        assert_eq!(pool.engines[0].scrub_ce.pending_sched_restore_mask, 0);
+        assert_eq!(pool.engines[0].scrub_ce.unissued_preempt, 0);
+        assert!(mock.with(|m| m.reg_writes.contains(&(RUNLIST_PREEMPT_REG, 1 << 6))));
+    }
+
+    /// GP100 teardown must not accept quiescence on the scheduler-level drain alone: a
+    /// killed client can leave `TSG_PREEMPT.PENDING` (or the per-runlist PFIFO pending
+    /// bits) set while `0x2638` reads clear, so `deactivate` sweeps `fifo_pending_flags`
+    /// and only a confirmed `reset_gp100_channel_hardware` restores quiescence. An
+    /// unreadable `TSG_PREEMPT` is failed access, never evidence of idle hardware.
+    #[test]
+    fn gp100_deactivate_sweeps_fifo_pending_before_accepting_quiescence() {
+        // Phase A: nothing pends at the runlist level, but TSG_PREEMPT cannot be read.
+        let mock = MockPraminGuard::install();
+        let mut eng = LiveEngine::new();
+        eng.active = true;
+        eng.gpu_id = 7;
+        eng.pci = mock.pci();
+        eng.arch_mode = EngineArchMode::Pascal(ChipId::Gp100);
+        eng.gp107_graphics = Some(crate::gp107_firmware::Gp107RuntimeResources::test_gp100());
+        mock.with(|m| {
+            // PMC_ENABLE readable/writable so the channel-hardware reset pulse completes.
+            m.pmc_enable = Some(0);
+            m.plain_regs.insert(TSG_PREEMPT_REG, u32::MAX);
+        });
+        let _ = take_test_notes();
+        assert!(!eng.deactivate());
+        assert!(eng.pt_quiescence_unconfirmed());
+        // The final sweep ran (reason 8) and flagged the unconfirmed TSG (bit 9).
+        let (_, value) = take_test_notes()
+            .into_iter()
+            .find(|(code, _)| *code == 0x4c47_0343)
+            .expect("GP100 final FIFO sweep note");
+        assert_eq!(value & 0xff, 8);
+        assert_ne!(value & (1 << 9), 0);
+        drop(mock);
+
+        // Phase B: the identical engine with a readable, clear TSG_PREEMPT: the sweep
+        // finds nothing pending and quiescence is accepted (no FIFO-driven latch).
+        let mock = MockPraminGuard::install();
+        let mut eng = LiveEngine::new();
+        eng.active = true;
+        eng.gpu_id = 7;
+        eng.pci = mock.pci();
+        eng.arch_mode = EngineArchMode::Pascal(ChipId::Gp100);
+        eng.gp107_graphics = Some(crate::gp107_firmware::Gp107RuntimeResources::test_gp100());
+        mock.with(|m| {
+            m.pmc_enable = Some(0);
+            m.plain_regs.insert(TSG_PREEMPT_REG, 0);
+        });
+        let _ = take_test_notes();
+        let _retired = eng.deactivate();
+        assert!(!eng.pt_quiescence_unconfirmed());
     }
 
     #[test]

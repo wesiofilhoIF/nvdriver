@@ -2135,8 +2135,6 @@ const NOTE_LEGACY_FW: u32 = 0x4c47_0005;
 const NOTE_LEGACY_ACR_MB0: u32 = 0x4c47_0006;
 const NOTE_LEGACY_HBM_RESTORE_FAIL: u32 = 0x4c47_0007;
 const NOTE_LEGACY_HBM_LOCK_FAIL: u32 = 0x4c47_0008;
-#[cfg(not(nv_rs_edu_guest))]
-const NOTE_LEGACY_IRQ_FAIL: u32 = 0x4c47_0009;
 /// GM107's FECS/GPCCS may still be running. After a failed netlist start, the reset or the cleanup
 /// could not confirm a quiet GR (value: the errno of the start). After a warm stop or a failed
 /// activation, the unload failed (value: its errno), or was skipped because the engines are not
