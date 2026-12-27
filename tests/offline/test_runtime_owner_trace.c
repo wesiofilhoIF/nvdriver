@@ -20,6 +20,13 @@ struct nv_rs_gpu_owner {
     struct task_struct *runtime_task;
     struct pm_state *gpu;
     bool open_removing, aer_recovering;
+    bool gp107, gp100, runtime_draining, runtime_abandon;
+    bool diagnostic_open_lock, runtime_clock_lock;
+    bool runtime_refuse_requests, runtime_clock_available, runtime_clock_pending;
+    unsigned int runtime_park_ms;
+    unsigned long runtime_park_due;
+    u32 runtime_clock_status;
+    unsigned runtime_clock_done;
     bool runtime_gr_reset_spin, runtime_gr_reset_lock;
     int runtime_gr_reset_rc, runtime_hshub_rc;
     u32 runtime_hshub_cfg[4];
@@ -71,6 +78,8 @@ void record(struct nv_rs_pci *pci, unsigned char tag)
 #define WRITE_ONCE(x, v) ((x) = (v))
 #define smp_store_release(p, v) (*(p) = (v))
 #define smp_load_acquire(p) (*(p))
+#define smp_rmb() ((void)0)
+#define smp_wmb() ((void)0)
 #define atomic_read(p) (*(p))
 #define dev_err(...) ((void)0)
 #define dev_warn(...) ((void)0)
@@ -84,7 +93,11 @@ void record(struct nv_rs_pci *pci, unsigned char tag)
 #define NV_RS_WAIT_TIMEOUT(module, expired, ...) (expired)
 #define try_wait_for_completion(p) try_wait_completion(p)
 #define wait_for_completion_timeout(p, ms) wait_completion_timeout((p), (ms))
+#define wait_for_completion_interruptible_timeout(p, ms) \
+    ((void)(p), (void)(ms), assert(false), 0L)
 #define wait_event_idle_timeout(q, cond, ms) schedule_wait(owner, &(q), (cond), (ms))
+#define sched_show_task(task) ((void)(task))
+#define NV_RS_GP100_RUNTIME_STOP_WAIT_MS 53000
 
 static void check_stop_counts(unsigned expected)
 {
@@ -234,6 +247,12 @@ static void put_task_struct(struct task_struct *task)
 }
 static void schedule_wait(struct nv_rs_gpu_owner *, const int *, bool, unsigned);
 extern int mock_hold(struct nv_rs_pci *, int, int, u32, int, bool, bool, bool);
+
+static bool nv_rs_gp107_runtime_quarantined(struct nv_rs_pci *pci)
+{
+    (void)pci;
+    return false;
+}
 
 static int nv_rs_gpu_first_open(int *key)
 {
