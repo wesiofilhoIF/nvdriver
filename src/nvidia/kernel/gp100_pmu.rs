@@ -6336,3 +6336,7 @@ impl pmu_fbq::Io for FbqIo<'_, '_> {
         Ok(NvStatus::OK)
     }
 }
+
+#[cfg(test)]
+#[path = "gp100_pmu_tests.rs"]
+pub(crate) mod tests;
