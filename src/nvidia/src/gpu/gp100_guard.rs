@@ -697,6 +697,30 @@ mod tests {
         assert_eq!(lines_for(79), LINES_09);
     }
 
+    /// Cap/floor selector contracts feeding `Window::rails` (A2 investigation artifact, test
+    /// code only): the parameter-vs-table selection and the absolute clamps are what guarantee
+    /// the guard's domain stays bounded in regulator outputs alone - every bound here is a
+    /// voltage/electrical limit, none reads temperature, board power or clock frequency
+    /// (trip codes 1..7 of note 0x4c47_037c are all electrical).
+    #[test]
+    fn cap_and_floor_selectors_clamp_to_the_absolute_limits() {
+        // Parameter 0 selects the per-card table; any parameter is clamped to the ceiling.
+        assert_eq!(pwm_cap(0, 40), 40);
+        assert_eq!(pwm_cap(0, PWM_DUTY_CEILING + 5), PWM_DUTY_CEILING);
+        assert_eq!(pwm_cap(37, 40), 37);
+        assert_eq!(pwm_cap(u32::MAX, 40), PWM_DUTY_CEILING);
+        // The GPIO-VID floor: parameter 0 means snapshot minus the margin (saturating), a
+        // parameter overrides it, and neither ever goes below the absolute floor.
+        assert_eq!(vid_floor(0, 85), 85 - VID_MARGIN);
+        assert_eq!(vid_floor(0, 2), VID_CODE_FLOOR);
+        assert_eq!(vid_floor(0, 0), VID_CODE_FLOOR);
+        assert_eq!(vid_floor(70, 85), 70.max(VID_CODE_FLOOR));
+        assert_eq!(vid_floor(u32::MAX, 85), u32::MAX);
+        assert!(vid_floor(0, u32::MAX) >= VID_CODE_FLOOR);
+        // A period of zero has no volts: the marker, never a wrapped division result.
+        assert_eq!(pwm_microvolts(0x50, 0), u32::MAX);
+    }
+
     #[test]
     fn one_duty_step_allowed_exactly() {
         // Step 3.4c on card 0a: snapshot duty 0x3b, tightened cap 0x3c, one rise allowed.
