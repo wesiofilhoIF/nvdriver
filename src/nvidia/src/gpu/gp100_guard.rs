@@ -577,14 +577,23 @@ pub const fn test_floor(code: u32) -> Option<u32> {
 
 /// Latch bits of the guard state, as noted.
 pub mod state {
-    /// The window tripped: PMU stopped, the snapshot written back and verified.
+    /// The window tripped AND the trip callback proved the PMU stop (every stop write accepted
+    /// and NV_PMC_ENABLE read back without a PRI fault marker and with the PMU bit clear); the
+    /// snapshot was then written back (the restore result itself is in the guard record,
+    /// `Restored` - the latch is not a claim that every write landed).
     pub const TRIPPED: u32 = 1;
     /// The PMU was found halted (CPUCTL bit 4) outside a planned reset.
     pub const HALTED: u32 = 2;
     /// A register read failed (device removed or off the bus): the guard stopped watching.
     pub const LOST: u32 = 4;
+    /// The window tripped but the PMU stop could NOT be proven (a stop write failed, or
+    /// NV_PMC_ENABLE did not read back with the PMU bit clear): the regulators were NOT written
+    /// and the board state is indeterminate. Never a claim of containment - the latch, the notes
+    /// and the refusal of new requests are reporting only; the process-context paths retry the
+    /// confirmed reset and skip the rails while it stays unconfirmed (safety-fault reason 8).
+    pub const TRIP_UNPROVEN: u32 = 8;
     /// Any of these latches the device: nothing more is sent to the PMU.
-    pub const LATCHED: u32 = TRIPPED | HALTED | LOST;
+    pub const LATCHED: u32 = TRIPPED | HALTED | LOST | TRIP_UNPROVEN;
 }
 
 /// The guard's pace (`gp100_pmu_guard_idle_ms`): the always-on guard's period between passes.
@@ -1112,10 +1121,39 @@ mod tests {
     }
 
     #[test]
+    fn state_bits_are_distinct_and_every_one_latches() {
+        // Pinned contract: the trip outcomes are exclusive bits, all of them latches, and
+        // TRIPPED (proven stop) never overlaps TRIP_UNPROVEN.
+        assert_eq!(state::TRIPPED, 1);
+        assert_eq!(state::HALTED, 2);
+        assert_eq!(state::LOST, 4);
+        assert_eq!(state::TRIP_UNPROVEN, 8);
+        assert_eq!(state::LATCHED, 15);
+        assert_eq!(state::TRIPPED & state::TRIP_UNPROVEN, 0);
+        for bit in [
+            state::TRIPPED,
+            state::HALTED,
+            state::LOST,
+            state::TRIP_UNPROVEN,
+        ] {
+            assert_ne!(state::LATCHED & bit, 0);
+            // A latched bit forces the fast pace even at the verified idle point.
+            assert_eq!(pace::period_ns(10, true, false, bit, false), pace::FAST_NS);
+        }
+    }
+
+    #[test]
     fn pace_parameter_zero_is_always_fast() {
         for at_idle in [false, true] {
             for pending in [false, true] {
-                for bits in [0, state::TRIPPED, state::HALTED, state::LOST, 8] {
+                for bits in [
+                    0,
+                    state::TRIPPED,
+                    state::HALTED,
+                    state::LOST,
+                    state::TRIP_UNPROVEN,
+                    16,
+                ] {
                     for test in [false, true] {
                         assert_eq!(
                             pace::period_ns(0, at_idle, pending, bits, test),
@@ -1155,11 +1193,15 @@ mod tests {
         assert_eq!(pace::period_ns(10, true, false, state::HALTED, false), fast);
         assert_eq!(pace::period_ns(10, true, false, state::LOST, false), fast);
         assert_eq!(
+            pace::period_ns(10, true, false, state::TRIP_UNPROVEN, false),
+            fast
+        );
+        assert_eq!(
             pace::period_ns(10, true, false, state::LATCHED, false),
             fast
         );
         assert_eq!(
-            pace::period_ns(10, true, false, 8, false),
+            pace::period_ns(10, true, false, 16, false),
             fast,
             "unknown bit"
         );

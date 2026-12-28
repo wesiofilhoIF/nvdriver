@@ -47,17 +47,28 @@ fn read_pri_status(guard: &mut LockedGpuRegisters, register: u32) -> Result<u32,
     Ok(value)
 }
 
-/// Reset the PMU Falcon: halt it, clear interrupts, cycle its NV_PMC_ENABLE bit, wait for
-/// IMEM/DMEM scrubbing, then copy the boot vector into PMU + 0x084 (`gm200_flcn_enable`).
+/// Reset the PMU Falcon: if currently enabled (`NV_PMC_ENABLE` bit 13 set), halt it, clear
+/// interrupts, and assert its `NV_PMC_ENABLE` reset with read-back verification; then release
+/// reset with read-back verification, wait for IMEM/DMEM scrubbing, and copy the boot vector into
+/// `PMU + 0x084` (`gm200_flcn_enable`). Skipping the falcon disable writes when bit 13 is already
+/// clear allows recovery after a guard trip that holds the PMU in reset (where PMU registers
+/// return `0xbadf1201`).
 #[inline(never)]
 pub(crate) fn reset_pmu(guard: &mut LockedGpuRegisters) -> Result<(), i32> {
-    // gm200_flcn_disable: halt, clear interrupts, reset_pmc.
-    masked_write(guard, PMU + 0x048, 3, 0)?;
-    guard.write(PMU + 0x014, u32::MAX)?;
-    masked_write(guard, PMC_ENABLE, PMC_ENABLE_PMU, 0)?;
-    let _ = read_pri_status(guard, PMC_ENABLE)?;
+    let pmc_before = read_pri_status(guard, PMC_ENABLE)?;
+    if pmc_before & PMC_ENABLE_PMU != 0 {
+        // gm200_flcn_disable: halt, clear interrupts, reset_pmc.
+        masked_write(guard, PMU + 0x048, 3, 0)?;
+        guard.write(PMU + 0x014, u32::MAX)?;
+        masked_write(guard, PMC_ENABLE, PMC_ENABLE_PMU, 0)?;
+        if read_pri_status(guard, PMC_ENABLE)? & PMC_ENABLE_PMU != 0 {
+            return Err(-5);
+        }
+    }
     masked_write(guard, PMC_ENABLE, PMC_ENABLE_PMU, PMC_ENABLE_PMU)?;
-    let _ = read_pri_status(guard, PMC_ENABLE)?;
+    if read_pri_status(guard, PMC_ENABLE)? & PMC_ENABLE_PMU == 0 {
+        return Err(-5);
+    }
     // gm200_flcn_reset_wait_mem_scrubbing: a no-op mask of MAILBOX0, then 10 ms for DMACTL[2:1].
     masked_write(guard, PMU + 0x040, 0, 0)?;
     let mut scrubbed = false;

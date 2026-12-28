@@ -3994,9 +3994,9 @@ pub unsafe extern "C" fn nv_rs_gpu_pm_runtime_suspend(
         // After the references: a retiring worker clears the flag before it drops its lease, so
         // a set flag means that `state` counts that lease.
         let parked = (*worker_parked).load(Ordering::Acquire);
-        #[cfg(not(nv_rs_edu_guest))]
+        #[cfg(all(not(nv_rs_edu_guest), any(not(test), feature = "host")))]
         let active_acr_lease = crate::gp107_firmware::firmware_reserved((*storage).pci.as_ptr());
-        #[cfg(nv_rs_edu_guest)]
+        #[cfg(not(all(not(nv_rs_edu_guest), any(not(test), feature = "host"))))]
         let active_acr_lease = false;
         let effective_refs =
             match effective_runtime_suspend_refs(state & REFERENCES, parked, active_acr_lease) {

@@ -72,6 +72,11 @@ struct nv_rs_gpu_owner {
     bool runtime_short_wait;
     bool runtime_stop_req;
     bool runtime_stopping;
+    bool runtime_abandon;
+    bool runtime_draining;
+    bool gp107;
+    unsigned int runtime_park_ms;
+    bool runtime_refuse_requests;
     bool aer_recovering;
     atomic_t runtime_gr_reset_state;
     int runtime_gr_reset_rc;
@@ -108,6 +113,7 @@ static bool set_aer_on_runtime_lock;
 static struct nv_rs_gpu_owner *aer_hook_owner;
 
 static void nv_rs_gpu_owner_set_aer_recovering(struct nv_rs_gpu_owner *owner, bool recovering);
+static bool nv_rs_gp107_runtime_quarantined(struct nv_rs_pci *pci) { (void)pci; return false; }
 
 static void mutex_lock(struct mutex *m)
 {

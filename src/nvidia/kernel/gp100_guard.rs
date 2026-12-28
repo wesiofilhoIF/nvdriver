@@ -8,11 +8,20 @@
 //! (`gp100_guard::Window`, the rules of the in-wait watchdog) and reads PMU CPUCTL.
 //!
 //! On a breach, still in the timer callback and without any lock: stop the PMU (the first half of
-//! `reset_pmu`: Nouveau gm200_flcn_disable, then the PMU bit of NV_PMC_ENABLE cleared), put both
-//! regulators back to the snapshot (`gp100_guard::restore`: the one whose voltage must come down
-//! first), read back and verify, then latch `TRIPPED`. The
-//! process-context path sees the latch at its next check, sends nothing more and fails; teardown
-//! then retires the guard (cancel joins the callback) and completes the PMU reset as before.
+//! `reset_pmu`: Nouveau gm200_flcn_disable, then the PMU bit of NV_PMC_ENABLE cleared), then prove
+//! the stop from the NV_PMC_ENABLE read-back (readable, no PRI fault marker, PMU bit clear) and
+//! ONLY then put both regulators back to the snapshot (`gp100_guard::restore`: the one whose
+//! voltage must come down first), read back and verify, and latch `TRIPPED`. When the stop cannot
+//! be proven - a stop write failed, or the read-back still names the PMU - the regulators are NOT
+//! written (writing the snapshot over a PMU that may still drive them is the undervoltage pattern
+//! this branch must not guess at, the same fail-closed rule as
+//! `Rtos::retire_reset_and_restore`) and `TRIP_UNPROVEN` is latched instead, with the stop-write
+//! mask and the raw read-back noted (`GUARD_TRIP_UNPROVEN`). The process-context path sees the
+//! latch at its next check, sends nothing more and fails; a proven trip is restored once more
+//! from process context, an unproven one retries the confirmed reset and skips the rails while it
+//! stays unconfirmed. Teardown then retires the guard (cancel joins the callback) and completes
+//! the PMU reset as before. The latch, the notes and the refusal of new requests are containment
+//! and reporting - never thermal protection.
 //!
 //! A PMU found halted (CPUCTL bit 4) is first dumped (`gp100_halt::capture` through the same
 //! lock-free accessors, into the record: falcon registers, error registers, queue positions,
@@ -87,6 +96,11 @@ struct Record {
     seen: [u32; MAX_WATCHED],
     cpuctl: u32,
     pmc_after: u32,
+    /// Stop-write failures of a trip pass: bit 0 the ITFEN mask write (PMU + 0x048), bit 1 the
+    /// interrupt mask write (PMU + 0x014), bit 2 the NV_PMC_ENABLE PMU-bit write, bit 3 the
+    /// NV_PMC_ENABLE read-back failed. 0 with `TRIPPED` (the stop was proven); evidence for
+    /// `TRIP_UNPROVEN`, noted as `GUARD_TRIP_UNPROVEN`.
+    stop_failed: u32,
     restored: Restored,
     detect_ns: u64,
     stopped_ns: u64,
@@ -156,8 +170,20 @@ fn write(pci: *mut c_void, offset: u32, value: u32) -> Result<(), i32> {
     }
 }
 
+/// True when a `NV_PMC_ENABLE` read-back is unambiguous proof that the PMU is held in reset:
+/// not a PCIe/PRI fault marker (`0xffffffff` or `0xbadxxxxx`) and with the PMU reset bit clear.
+/// Shared by the hardirq trip gate and process-context `TRIPPED` re-confirmation.
+pub(super) const fn is_pmu_held_in_reset(word: u32) -> bool {
+    !nv_rs_core::gpu::bar0_poll::is_pri_fault_word(word) && word & PMC_ENABLE_PMU == 0
+}
+
 fn masked(pci: *mut c_void, offset: u32, mask: u32, value: u32) -> Result<(), i32> {
     let previous = read(pci, offset)?;
+    // Reject PCIe/PRI fault words before RMW, matching `read_pri_status` in `reset_pmu`: never
+    // mask and write a fault marker back into `NV_PMC_ENABLE` or `PMU + 0x048`.
+    if nv_rs_core::gpu::bar0_poll::is_pri_fault_word(previous) {
+        return Err(-5);
+    }
     write(pci, offset, (previous & !mask) | (value & mask))
 }
 
@@ -256,8 +282,13 @@ fn lost(data: &Data, record: &mut Record, error: i32) {
     data.state.fetch_or(state::LOST, Ordering::Release);
 }
 
-/// The trip action, in the timer callback: stop the PMU, write the snapshot back, verify, latch.
-/// No lock, no sleep; the timer is not re-armed.
+/// The trip action, in the timer callback: stop the PMU, prove the stop from the NV_PMC_ENABLE
+/// read-back, write the snapshot back ONLY while the stop is proven, verify, latch. No lock, no
+/// sleep; the timer is not re-armed. An unproven stop latches `TRIP_UNPROVEN` with the regulators
+/// untouched: writing the snapshot over a PMU that may still drive them is the undervoltage
+/// pattern this guard must not guess at (audit round GPT-6.2; the same fail-closed rule as
+/// `Rtos::retire_reset_and_restore`). The latch and the notes are containment and reporting,
+/// never thermal protection.
 fn trip(
     data: &Data,
     record: &mut Record,
@@ -277,15 +308,40 @@ fn trip(
     // Stop the PMU first so nothing drives the regulator while it is restored: Nouveau
     // gm200_flcn_disable (ITFEN bits 1:0 cleared, all interrupts masked), then the PMU held in
     // reset through NV_PMC_ENABLE (gk104_mc_reset: bit 13), as the first half of `reset_pmu`.
-    let _ = masked(pci, PMU + 0x048, 3, 0);
-    let _ = write(pci, PMU + 0x014, u32::MAX);
-    let _ = masked(pci, PMC_ENABLE, PMC_ENABLE_PMU, 0);
-    record.pmc_after = read(pci, PMC_ENABLE).unwrap_or(u32::MAX);
+    // Every failure is recorded: the read-back below is the proof, this mask is the evidence.
+    let mut stop_failed = 0u32;
+    if masked(pci, PMU + 0x048, 3, 0).is_err() {
+        stop_failed |= 1;
+    }
+    if write(pci, PMU + 0x014, u32::MAX).is_err() {
+        stop_failed |= 2;
+    }
+    if masked(pci, PMC_ENABLE, PMC_ENABLE_PMU, 0).is_err() {
+        stop_failed |= 4;
+    }
+    let pmc_after = read(pci, PMC_ENABLE);
+    record.pmc_after = pmc_after.unwrap_or(u32::MAX);
+    if pmc_after.is_err() {
+        stop_failed |= 8;
+    }
+    record.stop_failed = stop_failed;
     record.stopped_ns = now_ns();
-    // Both regulators back to the snapshot, the one whose voltage must come down first.
-    record.restored = gp100_guard::restore(&mut IrqIo(pci), &data.window);
+    // The stop is proven only by unambiguous evidence: every stop write accepted, and the
+    // NV_PMC_ENABLE read-back readable, without a PRI fault marker, and with the PMU bit clear
+    // (the PMU held in reset, driving nothing) - the same PRI-fault rejection `read_pri_status`
+    // enforces in `reset_pmu`. A failed write is not overridden by a favourable read-back: an
+    // error completion leaves the register state uncertain, and this branch must not guess.
+    let proven = stop_failed == 0 && pmc_after.is_ok_and(is_pmu_held_in_reset);
+    if proven {
+        // Both regulators back to the snapshot, the one whose voltage must come down first.
+        record.restored = gp100_guard::restore(&mut IrqIo(pci), &data.window);
+        data.state.fetch_or(state::TRIPPED, Ordering::Release);
+    } else {
+        // Unproven: the rails stay untouched and the indeterminate state is latched, for the
+        // process-context paths to retry the confirmed reset (skipping the rails while it fails).
+        data.state.fetch_or(state::TRIP_UNPROVEN, Ordering::Release);
+    }
     record.restored_ns = now_ns();
-    data.state.fetch_or(state::TRIPPED, Ordering::Release);
 }
 
 /// A copyable view of the latch for the transport provider (`FbqIo`). Valid while the guard
@@ -530,7 +586,7 @@ fn note_start(pci: *mut c_void, test_ms: u32, test_rail: u32, test_armed: bool, 
     }
 }
 
-/// After the join: passes, the trip, the halt, a lost read.
+/// After the join: passes, the trip (proven or unproven), the halt, a lost read.
 fn note_end(data: &Data) {
     let pci = data.pci;
     let record = unsafe { &*data.record.get() };
@@ -549,7 +605,7 @@ fn note_end(data: &Data) {
         emit(note::GUARD_PACE, record.slow_entries);
         emit(note::GUARD_PACE, data.idle_ms);
     }
-    if bits & state::TRIPPED != 0 {
+    if bits & (state::TRIPPED | state::TRIP_UNPROVEN) != 0 {
         emit(
             note::GUARD_TRIP,
             (u32::from(record.breach_test) << 16) | (record.breach_index << 8) | record.breach_code,
@@ -559,6 +615,8 @@ fn note_end(data: &Data) {
         for &word in &record.seen[..data.window.watched().len()] {
             emit(note::GUARD_TRIP, word);
         }
+    }
+    if bits & state::TRIPPED != 0 {
         let restored = &record.restored;
         emit(note::GUARD_RESTORE, u32::from(record.pmc_after & PMC_ENABLE_PMU == 0));
         emit(note::GUARD_RESTORE, u32::from(restored.vid_first));
@@ -574,6 +632,15 @@ fn note_end(data: &Data) {
         );
         emit(
             note::GUARD_RESTORE,
+            record.restored_ns.wrapping_sub(record.detect_ns) as u32,
+        );
+    }
+    if bits & state::TRIP_UNPROVEN != 0 {
+        // No restore was performed: the stop evidence instead (`GUARD_TRIP_UNPROVEN`).
+        emit(note::GUARD_TRIP_UNPROVEN, record.stop_failed);
+        emit(note::GUARD_TRIP_UNPROVEN, record.pmc_after);
+        emit(
+            note::GUARD_TRIP_UNPROVEN,
             record.restored_ns.wrapping_sub(record.detect_ns) as u32,
         );
     }

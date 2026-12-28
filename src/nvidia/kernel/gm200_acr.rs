@@ -107,33 +107,9 @@ pub(super) fn readouts(guard: &mut LockedGpuRegisters) {
     }
 }
 
-/// Nouveau gm200_flcn_disable + gm200_flcn_enable for the GP100 PMU (gm200_pmu_flcn: reset_pmc,
-/// no reset_eng): stop the falcon, clear its interrupts, cycle its NV_PMC_ENABLE bit, wait for
-/// IMEM/DMEM scrubbing, hand it the chip id. The PMU arrives with the stale state of the previous
-/// driver (CPUCTL, SCTL and MAILBOX0 left by its ACR unload).
-#[inline(never)]
+/// Delegates to the shared GP100 PMU Falcon reset (`gp100_pmu_reset::reset_pmu`).
 pub(crate) fn reset_pmu(guard: &mut LockedGpuRegisters) -> Result<(), i32> {
-    masked_write(guard, PMU + 0x048, 3, 0)?;
-    guard.write(PMU + 0x014, u32::MAX)?;
-    masked_write(guard, PMC_ENABLE, PMC_ENABLE_PMU, 0)?;
-    let _ = guard.read(PMC_ENABLE)?;
-    masked_write(guard, PMC_ENABLE, PMC_ENABLE_PMU, PMC_ENABLE_PMU)?;
-    let _ = guard.read(PMC_ENABLE)?;
-    // gm200_flcn_reset_wait_mem_scrubbing: a no-op mask of MAILBOX0, then 10 ms for DMACTL[2:1].
-    masked_write(guard, PMU + 0x040, 0, 0)?;
-    let mut scrubbed = false;
-    for _ in 0..1000 {
-        if guard.read(PMU + 0x10c)? & 6 == 0 {
-            scrubbed = true;
-            break;
-        }
-        unsafe { nv_rs_os_busy_us(10) };
-    }
-    if !scrubbed {
-        return Err(-110);
-    }
-    let boot0 = guard.read(0)?;
-    guard.write(PMU + 0x084, boot0)
+    crate::gp100_pmu_reset::reset_pmu(guard)
 }
 
 /// gm200_pmu_flcn_bind_stat: the PMU reports its context-bind state through ICD register 0x30e

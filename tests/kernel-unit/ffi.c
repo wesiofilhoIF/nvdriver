@@ -2321,22 +2321,103 @@ void nv_rs_irq_msix_boot_timeout(void *pci, uint8_t progress)
     (void)pci;
     (void)progress;
 }
+/* Virtual nano timer (test-only), gated by fixture_nano_virtual(). Default (knob off) keeps
+ * the historical stub: create refuses with -95 and no callback ever runs. With the knob on,
+ * create/start/cancel/destroy follow the Linux adapter's contract (nano_timer_adapter.c:
+ * start refused with -EBUSY once cancel/destroy began; cancel/destroy join the callback),
+ * and fixture_nano_fire_last() runs the most recent live timer's callback synchronously -
+ * one hardirq pass on the test thread. Single-threaded fixture: no real concurrency,
+ * preemption or expiry timing is modelled; the callback re-arms itself through
+ * nv_rs_nano_start exactly as in production, and a trip that must not re-arm leaves the
+ * timer unarmed so the next fire reports -1. */
+struct fixture_nano_timer {
+    void (*callback)(void *);
+    void *payload;
+    bool armed;
+    bool closed;
+    struct fixture_nano_timer *next;
+};
+static bool fixture_nano_virtual_on;
+static struct fixture_nano_timer *fixture_nano_live; /* most recent first */
+void fixture_nano_virtual(bool on) { fixture_nano_virtual_on = on; }
 void *nv_rs_nano_payload_alloc(size_t bytes) { return bytes ? calloc(1, bytes) : NULL; }
 void nv_rs_nano_payload_free(void *payload) { free(payload); }
 int nv_rs_nano_create(void (*callback)(void *), void *payload, void **out)
 {
-    (void)callback; (void)payload;
+    struct fixture_nano_timer *t;
     if (out)
         *out = NULL;
-    return -95;
+    if (!fixture_nano_virtual_on)
+        return -95;
+    if (!callback || !payload)
+        return -EINVAL;
+    t = calloc(1, sizeof(*t));
+    if (!t)
+        return -ENOMEM;
+    t->callback = callback;
+    t->payload = payload;
+    t->next = fixture_nano_live;
+    fixture_nano_live = t;
+    if (out)
+        *out = t;
+    return 0;
 }
 int nv_rs_nano_start(void *owner, u64 ns)
 {
-    (void)owner; (void)ns;
-    return -95;
+    struct fixture_nano_timer *t = owner;
+    (void)ns;
+    if (!t)
+        return -EINVAL;
+    if (t->closed)
+        return -EBUSY; /* as the adapter: refused once cancel or close began */
+    t->armed = true;
+    return 0;
+}
+int nv_rs_nano_cancel(void *owner, u32 *was_active)
+{
+    struct fixture_nano_timer *t = owner;
+    if (!t || !was_active)
+        return -EINVAL;
+    if (t->closed)
+        return -EINVAL;
+    /* hrtimer_cancel joins a running callback; single-threaded, none is. */
+    *was_active = t->armed ? 1 : 0;
+    t->armed = false;
+    return 0;
 }
 int nv_rs_nano_destroy(void *owner)
 {
-    (void)owner;
+    struct fixture_nano_timer *t = owner;
+    struct fixture_nano_timer **pp;
+    if (!t)
+        return -EINVAL;
+    t->closed = true;
+    t->armed = false;
+    for (pp = &fixture_nano_live; *pp && *pp != t; pp = &(*pp)->next)
+        ;
+    if (*pp)
+        *pp = t->next;
+    free(t);
     return 0;
+}
+/* Runs the most recent live virtual timer's callback once (one hardirq pass): 0 fired,
+ * -1 live but not armed, -2 no live virtual timer (the knob was off, or none created). */
+int fixture_nano_fire_last(void)
+{
+    struct fixture_nano_timer *t = fixture_nano_live;
+    if (!t)
+        return -2;
+    if (!t->armed)
+        return -1;
+    t->armed = false; /* one-shot, as the hrtimer: the callback re-arms itself or not */
+    t->callback(t->payload);
+    return 0;
+}
+/* 1 when the most recent live virtual timer is armed, 0 when not, -2 with none live. */
+int fixture_nano_armed_last(void)
+{
+    struct fixture_nano_timer *t = fixture_nano_live;
+    if (!t)
+        return -2;
+    return t->armed ? 1 : 0;
 }

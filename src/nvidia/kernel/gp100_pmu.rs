@@ -68,7 +68,7 @@ use super::super::{
     decode_firmware_record, gp100_file, nv_rs_bringup_note, nv_rs_os_busy_us,
     nv_rs_os_schedule_tick, nv_rs_rom_buffer_alloc, nv_rs_rom_buffer_free, start_falcon,
     validate_acr_dma, Aperture, ImageBuffer, LoadUcode, PreparedFirmware, ACR_CODE_BYTES, CODE_VA,
-    PAGE, PMU, read_snapshot, wait_register, write_image,
+    PAGE, PMC_ENABLE, PMU, read_snapshot, wait_register, write_image,
 };
 use super::{
     bind_pmu_instance,
@@ -310,14 +310,16 @@ pub(crate) mod note {
     /// joined: passes made, the longest gap between two passes in microseconds, the
     /// milliseconds from the start to the last pass.
     pub const GUARD_PASSES: u32 = 0x4c47_0399;
-    /// Then, after a guard trip: test << 16 | watched index << 8 | trip code (codes as
-    /// `TRIP`, plus 0x20 a halt handled as a trip; test 1 when the trip-test window was in
-    /// force), the pass number, the PMU CPUCTL at detection, then the 11 watched words read
-    /// (order as `TRIP`).
+    /// Then, after a guard trip (latch bit 1 proven or bit 8 unproven): test << 16 | watched
+    /// index << 8 | trip code (codes as `TRIP`, plus 0x20 a halt handled as a trip; test 1 when
+    /// the trip-test window was in force), the pass number, the PMU CPUCTL at detection, then the
+    /// 11 watched words read (order as `TRIP`).
     pub const GUARD_TRIP: u32 = 0x4c47_039a;
-    /// Then: 1 if NV_PMC_ENABLE read back with the PMU bit clear after the stop, then the
-    /// restore as `RESTORE_DETAIL` (four words), then ns from detection to the PMU stopped, ns
-    /// from detection to both regulators written back and verified.
+    /// After a PROVEN trip only (bit 1; the unproven trip notes `GUARD_TRIP_UNPROVEN` instead):
+    /// 1 if NV_PMC_ENABLE read back with the PMU bit clear after the stop (always 1 under the
+    /// stop-proof gate), then the restore as `RESTORE_DETAIL` (four words), then ns from
+    /// detection to the PMU stopped, ns from detection to both regulators written back and
+    /// verified.
     pub const GUARD_RESTORE: u32 = 0x4c47_039b;
     /// Then, after the PMU was found halted (CPUCTL bit 4) outside a planned reset: CPUCTL, the
     /// pass number, milliseconds from the guard start.
@@ -325,8 +327,11 @@ pub(crate) mod note {
     /// Then, after a guard register read failed (device removed): the errno, the pass number.
     pub const GUARD_LOST: u32 = 0x4c47_039d;
     /// When a check first sees the guard latched (or teardown finds a latch no check saw, phase
-    /// 12): the latch bits (1 tripped, 2 halted, 4 lost), then the phase. After a trip, both
-    /// regulators are then restored once more from process context (`RESTORE`).
+    /// 12): the latch bits (1 tripped with a proven stop, 2 halted, 4 lost, 8 tripped with an
+    /// unproven stop), then the phase. After a proven trip (1), both regulators are then restored
+    /// once more from process context (`RESTORE`); after an unproven trip (8) they are NOT
+    /// restored until a process-context reset is confirmed (`retire_reset_and_restore`), and the
+    /// stop evidence follows as `GUARD_TRIP_UNPROVEN`.
     pub const GUARD_LATCH: u32 = 0x4c47_039e;
     /// Last guard note: the final state bits, then 0 (timer closed) or the close errno (timer,
     /// its lease and data leaked).
@@ -345,6 +350,16 @@ pub(crate) mod note {
     /// The hand-shake failed and the request was not sent: 1 timeout, 2 the guard latched, 3
     /// the timer refused the re-arm (closing); then microseconds waited, then passes seen.
     pub const GUARD_PACE_FAILED: u32 = 0x4c47_0483;
+    /// After a trip whose PMU stop could NOT be proven (`state::TRIP_UNPROVEN`, latch bit 8):
+    /// the mask of failed stop writes (bit 0 the ITFEN mask write PMU + 0x048, bit 1 the
+    /// interrupt mask write PMU + 0x014, bit 2 the NV_PMC_ENABLE PMU-bit write, bit 3 the
+    /// NV_PMC_ENABLE read-back failed), the raw NV_PMC_ENABLE read-back (0xffffffff: the read
+    /// failed or the bus answered a fault marker), then ns from detection to the end of the stop
+    /// attempt. NO regulator was written: the rails stay as found and the board state is
+    /// indeterminate. The process-context paths retry the confirmed reset and skip the rails
+    /// while it stays unconfirmed (safety-fault reason 8). Containment and reporting - never
+    /// thermal protection.
+    pub const GUARD_TRIP_UNPROVEN: u32 = 0x4c47_0487;
     /// At arm, with the PWM snapshot: the seven VID line registers (0xd610, 0xd614, 0xd618,
     /// 0xd628, 0xd62c, 0xd638, 0xd67c), then the GPIO-VID code (0xffffffff: a line not driven).
     pub const VID_SNAPSHOT: u32 = 0x4c47_03a0;
@@ -1745,10 +1760,11 @@ impl Rtos {
         Ok(gp100_rtos::noop_mismatch(&before, &after))
     }
 
-    /// One watchdog check. A latched guard fails it (if `TRIPPED`, the guard already stopped
-    /// the PMU and restored the regulators; if `LOST` or `HALTED` without `TRIPPED`, perform
-    /// best-effort retire, PMU reset, and rail restore). On an in-line trip: stop the PMU,
-    /// put the snapshot back, note, fail.
+    /// One watchdog check. A latched guard fails it (if `TRIPPED`, the guard proved the PMU stop
+    /// and restored the regulators in its callback; if `LOST`, `HALTED` or `TRIP_UNPROVEN`
+    /// without `TRIPPED`, perform best-effort retire, PMU reset, and rail restore - the rails
+    /// only on a confirmed reset). On an in-line trip: stop the PMU, put the snapshot back,
+    /// note, fail.
     pub(crate) fn check(&mut self, guard: &mut LockedGpuRegisters, phase: u32) -> Result<(), i32> {
         let latched = self.latched | self.latch().latched();
         if latched != 0 {
@@ -1757,19 +1773,19 @@ impl Rtos {
                 note(self.pci, note::GUARD_LATCH, latched);
                 note(self.pci, note::GUARD_LATCH, phase);
                 self.pmgr_halted(guard, latched, phase);
-                if latched & gp100_guard::state::TRIPPED != 0 {
-                    // The guard stopped the PMU and restored both regulators in its callback.
-                    // Retire it (it no longer runs) and restore once more from here: this
-                    // undoes any write process context made between the guard's restore and
-                    // now (the phase 10 no-op write could put back a value it read before).
+                if latched & (gp100_guard::state::TRIPPED | gp100_guard::state::TRIP_UNPROVEN) != 0 {
+                    // On `TRIPPED` the guard proved the PMU stop and restored both regulators; on
+                    // `TRIP_UNPROVEN` a stop write failed or read-back was not clean. Either way,
+                    // retire the guard and re-read `NV_PMC_ENABLE`: restore directly only if it
+                    // cleanly proves the PMU held in reset, otherwise fall back to the fail-closed
+                    // confirmed-reset path (`retire_reset_and_restore`).
                     self.retire_guard();
-                    self.restore_rails(guard);
+                    self.restore_after_tripped(guard);
                 } else {
-                    // `state::LOST` or `state::HALTED` without `TRIPPED`: the guard did not
-                    // trip/restore in its callback. Perform best-effort retire, PMU reset, and
-                    // rail restore (writes safely return `-ENODEV` if the device is gone, and
-                    // if still on the bus the PMU is never left running unguarded with elevated
-                    // rails).
+                    // `state::LOST` or `state::HALTED` without `TRIPPED`/`TRIP_UNPROVEN`:
+                    // perform best-effort retire, PMU reset, and rail restore (writes safely
+                    // return `-ENODEV` if the device is gone; the rails are restored only on a
+                    // CONFIRMED reset - `retire_reset_and_restore`).
                     let _ = self.retire_reset_and_restore(guard);
                 }
             }
@@ -1800,9 +1816,12 @@ impl Rtos {
             note(pci, note::TRIP, word);
         }
         // Stop the PMU first so nothing drives the PWM while it is restored (the guard first, so
-        // its callback cannot run during this reset).
-        self.latched |= gp100_guard::state::TRIPPED;
-        let _ = self.retire_reset_and_restore(guard);
+        // its callback cannot run during this reset). Latch `TRIPPED` only when the reset is
+        // confirmed; otherwise latch `TRIP_UNPROVEN`.
+        match self.retire_reset_and_restore(guard) {
+            Ok(()) => self.latched |= gp100_guard::state::TRIPPED,
+            Err(_) => self.latched |= gp100_guard::state::TRIP_UNPROVEN,
+        }
         self.fail(phase, -5)
     }
 
@@ -1819,8 +1838,24 @@ impl Rtos {
             .map_or(0, |guard| guard.retire() & gp100_guard::state::LATCHED)
     }
 
+    /// Second process-context rail restore after a `TRIPPED` guard latch: do not trust the
+    /// latch alone as proof that the PMU is still held in reset. Re-read `NV_PMC_ENABLE` and
+    /// restore directly only while it reads cleanly with the PMU reset bit clear; otherwise
+    /// route through the fail-closed confirmed-reset path (`retire_reset_and_restore`).
+    fn restore_after_tripped(&mut self, guard: &mut LockedGpuRegisters) {
+        if guard
+            .read(PMC_ENABLE)
+            .is_ok_and(super::guard::is_pmu_held_in_reset)
+        {
+            self.restore_rails(guard);
+        } else {
+            let _ = self.retire_reset_and_restore(guard);
+        }
+    }
+
     /// Best-effort guard retire, PMU reset, and rail restore shared by `trip`, `check`
-    /// (when the guard latched without `TRIPPED`, i.e. `LOST` or `HALTED`), and `stop`.
+    /// (when the guard latched without `TRIPPED`, i.e. `LOST`, `HALTED`, or `TRIP_UNPROVEN`),
+    /// and `stop`.
     /// Clears `self.running` only if `reset_pmu` succeeds so a subsequent `Rtos::stop` still
     /// retries and propagates any `-110` scrub timeout before ACR unload.
     /// Fail-closed on an UNCONFIRMED reset (audit round GPT-6.2): the rails are NOT
@@ -4273,9 +4308,10 @@ impl Rtos {
     }
 
     /// Runtime tick while holding (process context, the node lock held, about once a second,
-    /// and from every poll while a limit move is watched): a latched guard ends the hold (the
-    /// guard already stopped the PMU and put both regulators back to the boot voltages, so
-    /// nothing is sent); a limit move in its watch takes its next sample and nothing else is
+    /// and from every poll while a limit move is watched): a latched guard ends the hold (for
+    /// `TRIPPED` the guard proved the stop and put both regulators back to the boot voltages;
+    /// for the other latches `check` performed the best-effort retire/reset/restore; nothing is
+    /// sent in any case); a limit move in its watch takes its next sample and nothing else is
     /// done until it ends (`gp100_move_watch::tick_work`); `gp100_pmu_hold_s` passed walks
     /// down; otherwise the application clock limit is followed (`follow_limit`) before the
     /// sample.
@@ -5568,8 +5604,10 @@ impl Rtos {
             self.note_samples();
         }
         if was_holding || self.running || self.guard.is_some() {
-            self.latched |= gp100_guard::state::TRIPPED;
-            let _ = self.retire_reset_and_restore(guard);
+            match self.retire_reset_and_restore(guard) {
+                Ok(()) => self.latched |= gp100_guard::state::TRIPPED,
+                Err(_) => self.latched |= gp100_guard::state::TRIP_UNPROVEN,
+            }
             self.hub_restore(guard, hub_at::TRIP);
         }
         if was_holding {
@@ -5598,10 +5636,11 @@ impl Rtos {
         self.latch_safety_fault(rung_mhz, 0, 7);
     }
 
-    /// The guard latched during the hold (or process context tripped): for `TRIPPED`, the
-    /// guard callback already stopped the PMU and restored both regulators; for `LOST` or
-    /// `HALTED` without `TRIPPED`, `check` already performed best-effort retire, PMU reset, and
-    /// rail restore. Either way, nothing more is sent (no way down).
+    /// The guard latched during the hold (or process context tripped): for `TRIPPED`, the guard
+    /// callback proved the stop and restored both regulators; for `LOST`, `HALTED` or
+    /// `TRIP_UNPROVEN` without `TRIPPED`, `check` already performed best-effort retire, PMU
+    /// reset, and rail restore (the rails only on a confirmed reset). Either way, nothing more
+    /// is sent (no way down).
     pub(crate) fn end_tripped(&mut self, guard: &mut LockedGpuRegisters) {
         self.holding = false;
         self.free_watch_buffer();
@@ -5786,10 +5825,11 @@ impl Rtos {
         }
     }
 
-    /// The guard latched (`TRIPPED`, `HALTED`, or `LOST`) or process context stopped the PMU
-    /// (`!self.running`). `TRIPPED` stopped the PMU and restored both regulators in the
-    /// callback; `LOST` / non-trip `HALTED` and process-context `trip` perform best-effort
-    /// guard retire, PMU reset, and rail restore in `check` / `trip`.
+    /// The guard latched (`TRIPPED`, `HALTED`, `LOST`, or `TRIP_UNPROVEN`) or process context
+    /// stopped the PMU (`!self.running`). `TRIPPED` proved the stop and restored both regulators
+    /// in the callback; `LOST` / non-trip `HALTED` / `TRIP_UNPROVEN` and process-context `trip`
+    /// perform best-effort guard retire, PMU reset, and rail restore in `check` / `trip` (the
+    /// rails only on a confirmed reset).
     pub(crate) fn tripped(&self) -> bool {
         self.latched != 0 || !self.running
     }
@@ -5984,17 +6024,19 @@ impl Rtos {
         // Teardown: a divider still at this driver's `HUB_P0` goes back first (a plain host
         // write, whatever the PMU or the transport are doing).
         self.hub_restore(guard, hub_at::TEARDOWN);
-        // The guard ends before the reset (after a guard trip the PMU is held in reset; the full
-        // reset below makes it usable again for the ACR unload). A trip no check saw yet is
-        // handled as `check` does: noted, both regulators restored once more.
+        // The guard ends before the reset (after a proven guard trip the PMU is held in reset;
+        // the full reset below makes it usable again for the ACR unload). A trip or latch no
+        // check saw yet is handled as `check` does: noted, a proven trip restores both
+        // regulators once more, an unproven one retries the confirmed reset (rails only on
+        // confirmation).
         let bits = self.retire_guard();
         if bits != 0 && self.latched == 0 {
             self.latched = bits;
             note(self.pci, note::GUARD_LATCH, bits);
             note(self.pci, note::GUARD_LATCH, 12);
             self.pmgr_halted(guard, bits, 12);
-            if bits & gp100_guard::state::TRIPPED != 0 {
-                self.restore_rails(guard);
+            if bits & (gp100_guard::state::TRIPPED | gp100_guard::state::TRIP_UNPROVEN) != 0 {
+                self.restore_after_tripped(guard);
             } else {
                 // Ignored deliberately: `running` stays set on an unconfirmed reset and
                 // the retry below re-runs reset_pmu with `?` propagation (audit note: the

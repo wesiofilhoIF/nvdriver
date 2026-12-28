@@ -35,7 +35,28 @@ use super::*;
 unsafe extern "C" {
     fn fixture_pci_create() -> *mut core::ffi::c_void;
     fn fixture_pci_close(value: *mut core::ffi::c_void) -> i32;
+    fn fixture_mmio_enable();
+    fn fixture_mmio_disable();
+    fn fixture_mmio_set(offset: u64, value: u32);
+    fn fixture_mmio_get(offset: u64) -> u32;
+    fn fixture_mmio_fail_read(offset: u64);
+    fn fixture_mmio_after_reads(offset: u64, reads: u32, value: u32);
+    fn fixture_mmio_halt_on_write(offset: u64, mask: u32);
+    fn fixture_mmio_writes() -> u32;
+    fn fixture_nano_virtual(on: bool);
+    fn fixture_nano_fire_last() -> i32;
+    fn fixture_nano_armed_last() -> i32;
+    fn fixture_irq_regs(
+        model: Option<unsafe extern "C" fn(*mut c_void, u64, *mut u32, bool) -> i32>,
+    );
 }
+
+unsafe extern "C" fn noop_destroy(_: *mut c_void) {}
+unsafe extern "C" fn noop_retry(_: *mut c_void) {}
+unsafe extern "C" fn ok_lock(_: *mut c_void) -> i32 {
+    0
+}
+unsafe extern "C" fn noop_unlock(_: *mut c_void) {}
 
 /// Fail-closed REGRESSION suite for the F1 area against REAL production code over
 /// emulated IO - never hardware; every read/write lands in the dma-mock emulation.
@@ -51,22 +72,7 @@ unsafe extern "C" {
 /// before ANY restore remains a separate open blocker.
 #[test]
 fn retire_reset_fail_closed_regression() {
-    unsafe extern "C" {
-        fn fixture_pci_create() -> *mut core::ffi::c_void;
-        fn fixture_pci_close(value: *mut core::ffi::c_void) -> i32;
-        fn fixture_mmio_enable();
-        fn fixture_mmio_disable();
-        fn fixture_mmio_set(offset: u64, value: u32);
-        fn fixture_mmio_fail_read(offset: u64);
-        fn fixture_mmio_writes() -> u64;
-    }
-    unsafe extern "C" fn noop_destroy(_: *mut c_void) {}
-    unsafe extern "C" fn noop_retry(_: *mut c_void) {}
-    unsafe extern "C" fn ok_lock(_: *mut c_void) -> i32 {
-        0
-    }
-    unsafe extern "C" fn noop_unlock(_: *mut c_void) {}
-
+    // SAFETY: serialized kernel-unit process; token is released before returning.
     let token = unsafe { fixture_pci_create() };
     assert!(!token.is_null());
     let info = crate::gpu::ProbeInfo {
@@ -126,7 +132,6 @@ fn retire_reset_fail_closed_regression() {
         rtos.window = synthetic_window;
         rtos.snapshot = Some(Pwm([0xa0, 0x50, 0xa0, 0x3b]));
     }
-    let lines = [0x7000u32, 0x2000, 0x7000, 0x2000, 0x7000, 0x2000, 0x7000];
     // Every watched PWM word and VID line seeded WRONG (period/duty values deviating
     // from the snapshot; VID OUT bits inverted so decoded code and pins differ), so a
     // successful restore must visibly rewrite ALL of them and a failed reset must
@@ -376,19 +381,7 @@ fn lease_guard_reaches_the_emulated_registers() {
         GpuLease, ProbeInfo, nv_rs_gpu_prepare_owned, nv_rs_gpu_release_driver,
         nv_rs_gpu_set_probe_identity,
     };
-    unsafe extern "C" {
-        fn fixture_mmio_enable();
-        fn fixture_mmio_disable();
-        fn fixture_mmio_set(offset: u64, value: u32);
-        fn fixture_mmio_fail_read(offset: u64);
-    }
-    unsafe extern "C" fn noop_destroy(_: *mut c_void) {}
-    unsafe extern "C" fn noop_retry(_: *mut c_void) {}
-    unsafe extern "C" fn ok_lock(_: *mut c_void) -> i32 {
-        0
-    }
-    unsafe extern "C" fn noop_unlock(_: *mut c_void) {}
-
+    // SAFETY: serialized kernel-unit process; token is released before returning.
     let token = unsafe { fixture_pci_create() };
     assert!(!token.is_null());
     unsafe {
@@ -478,4 +471,767 @@ fn abort_hold_no_io_ends_an_injected_hold_in_software_only() {
     assert!(rtos.safety_fault, "finish_aborted_hold latches the safety fault");
     drop(storage);
     let _ = unsafe { fixture_pci_close(token) };
+}
+
+/// Virtual-timer offline harness for the real `gp100_guard` hardirq callback (`Shared::fire` /
+/// `trip`). Uses the test-only `fixture_nano_virtual` timer in `tests/kernel-unit/ffi.c` and the
+/// existing `fixture_irq_regs` interceptor for `nv_rs_pci_{read,write}32_irq`.
+///
+/// Single-threaded simulation only: verifies the production stop-proof state machine, error
+/// ordering, write gating and process-context re-confirmation over injected MMIO faults. Does NOT
+/// model real hrtimer preemption, concurrency, IRQ latency, VID pin-following or clock domains.
+mod guard_trip_virtual_timer {
+    use super::*;
+    use std::collections::BTreeMap;
+    use std::sync::Mutex;
+
+    const SNAPSHOT_PWM: Pwm = Pwm([0xa0, 0x50, 0xa0, 0x3b]);
+    const SNAPSHOT_LINES: [u32; 7] = [0x7000, 0x2000, 0x7000, 0x2000, 0x7000, 0x2000, 0x7000];
+    const WRONG_PWM: [u32; 4] = [0xc0, 0x60, 0xc0, 0x4b];
+    const SEEDED_VID: [u32; 7] = [
+        0x4000_0000,
+        0x4000_0111,
+        0x4000_0222,
+        0x4000_0333,
+        0x4000_0444,
+        0x4000_0555,
+        0x4000_0666,
+    ];
+    const PMC_ENABLE_REG: u32 = 0x200;
+    const PMC_ENABLE_PMU_BIT: u32 = 1 << 13;
+    const PMU_ITFEN: u32 = PMU + 0x048;
+    const PMU_INTR_CLEAR: u32 = PMU + 0x014;
+    const PMU_CPUCTL: u32 = PMU + 0x100;
+
+    #[derive(Default)]
+    struct IrqModel {
+        regs: BTreeMap<u32, u32>,
+        fail_write_itfen: bool,
+        fail_write_intr: bool,
+        fail_write_pmc: bool,
+        /// Return this value on `PMC_ENABLE` read after the stop write path was reached.
+        pmc_after_override: Option<u32>,
+        /// Return this errno on `PMC_ENABLE` read after the stop write path was reached.
+        pmc_after_err: Option<i32>,
+        /// Return this word on the `PMC_ENABLE` read inside `masked()`.
+        pmc_rmw_read_override: Option<u32>,
+        /// Tracks how many reads of `PMC_ENABLE_REG` occurred: 0 is inside `masked()`,
+        /// >= 1 is the post-stop verification read-back.
+        pmc_reads: u32,
+        ops: Vec<(bool, u32, u32, i32)>,
+    }
+
+    static IRQ_MODEL: Mutex<Option<IrqModel>> = Mutex::new(None);
+
+    unsafe extern "C" fn irq_handler(
+        _pci: *mut c_void,
+        offset: u64,
+        value: *mut u32,
+        write: bool,
+    ) -> i32 {
+        let reg = offset as u32;
+        let mut slot = IRQ_MODEL.lock().expect("IRQ_MODEL lock");
+        let model = slot.as_mut().expect("IRQ_MODEL installed");
+        if write {
+            // SAFETY: `value` points to the caller's word in `nv_rs_pci_write32_irq`.
+            let word = unsafe { *value };
+            if (reg == PMU_ITFEN && model.fail_write_itfen)
+                || (reg == PMU_INTR_CLEAR && model.fail_write_intr)
+                || (reg == PMC_ENABLE_REG && model.fail_write_pmc)
+            {
+                model.ops.push((true, reg, word, -5));
+                return -5;
+            }
+            model.regs.insert(reg, word);
+            model.ops.push((true, reg, word, 0));
+            return 0;
+        }
+        if reg == PMC_ENABLE_REG {
+            let read_idx = model.pmc_reads;
+            model.pmc_reads += 1;
+            if read_idx == 0 {
+                if let Some(word) = model.pmc_rmw_read_override {
+                    // SAFETY: `value` points to the caller's output slot.
+                    unsafe { *value = word };
+                    model.ops.push((false, reg, word, 0));
+                    return 0;
+                }
+            } else {
+                if let Some(err) = model.pmc_after_err {
+                    model.ops.push((false, reg, 0, err));
+                    return err;
+                }
+                if let Some(word) = model.pmc_after_override {
+                    // SAFETY: `value` points to the caller's output slot.
+                    unsafe { *value = word };
+                    model.ops.push((false, reg, word, 0));
+                    return 0;
+                }
+            }
+        }
+        let word = model.regs.get(&reg).copied().unwrap_or(0);
+        // SAFETY: `value` points to the caller's output slot.
+        unsafe { *value = word };
+        model.ops.push((false, reg, word, 0));
+        0
+    }
+
+    struct EnvReset;
+    impl Drop for EnvReset {
+        fn drop(&mut self) {
+            // SAFETY: serialized test process; restores default stub/no-model state even on panic.
+            unsafe {
+                fixture_irq_regs(None);
+                fixture_nano_virtual(false);
+                fixture_mmio_disable();
+            }
+            *IRQ_MODEL.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        }
+    }
+
+    fn is_rail_reg(reg: u32) -> bool {
+        matches!(reg, 0x20340 | 0x20344 | 0x20348 | 0x2034c)
+            || reg == nv_rs_core::gpu::gp100_guard::VID_TRIGGER
+            || nv_rs_core::gpu::gp100_guard::VID_LINES.contains(&reg)
+    }
+
+    fn test_window() -> Window {
+        let mut window = Window::default();
+        window
+            .rails(&SNAPSHOT_PWM, 62, &SNAPSHOT_LINES, 82)
+            .expect("consistent synthetic window");
+        window
+    }
+
+    fn base_irq_model(pwm: &[u32; 4], lines: &[u32; 7], cpuctl: u32) -> IrqModel {
+        let mut model = IrqModel::default();
+        for (&reg, &val) in PWM.iter().zip(pwm.iter()) {
+            model.regs.insert(reg, val);
+        }
+        for (&reg, &val) in nv_rs_core::gpu::gp100_guard::VID_LINES.iter().zip(lines.iter()) {
+            model.regs.insert(reg, val);
+        }
+        model.regs.insert(PMC_ENABLE_REG, PMC_ENABLE_PMU_BIT | 0x100);
+        model.regs.insert(PMU_ITFEN, 3);
+        model.regs.insert(PMU_CPUCTL, cpuctl);
+        model
+    }
+
+    struct Harness {
+        token: *mut c_void,
+        gpu: Box<core::mem::MaybeUninit<crate::gpu::KernelGpu>>,
+        _env: EnvReset,
+    }
+
+    impl Harness {
+        fn new(model: IrqModel) -> Self {
+            let env = EnvReset;
+            *IRQ_MODEL.lock().expect("IRQ_MODEL lock") = Some(model);
+            // SAFETY: serialized kernel-unit process; token closed in `Drop`.
+            let token = unsafe { fixture_pci_create() };
+            assert!(!token.is_null());
+            // SAFETY: serialized kernel-unit process; reset by `EnvReset::drop`.
+            unsafe {
+                fixture_nano_virtual(true);
+                fixture_irq_regs(Some(irq_handler));
+            }
+            let info = crate::gpu::ProbeInfo {
+                vendor: 0x10de,
+                device: 0x1c20,
+                subvendor: 0x10de,
+                subdevice: 0x1c20,
+                boot0: 0x1360_00a1,
+                boot1: 0,
+                boot42: 0x1360_0000,
+            };
+            let mut gpu = Box::new(core::mem::MaybeUninit::<crate::gpu::KernelGpu>::uninit());
+            // SAFETY: `gpu` is pinned on the heap and released in `Harness::drop`.
+            let prepared = unsafe {
+                crate::gpu::nv_rs_gpu_prepare_owned(
+                    token,
+                    &info,
+                    gpu.as_mut_ptr(),
+                    token,
+                    Some(noop_destroy),
+                    Some(noop_retry),
+                    Some(ok_lock),
+                    Some(noop_unlock),
+                )
+            };
+            assert_eq!(prepared, 0);
+            // SAFETY: `gpu` was initialized by `nv_rs_gpu_prepare_owned` above.
+            assert_eq!(
+                unsafe {
+                    crate::gpu::nv_rs_gpu_set_probe_identity(gpu.as_mut_ptr(), 0, 1, 0, 0, 0)
+                },
+                0
+            );
+            Self {
+                token,
+                gpu,
+                _env: env,
+            }
+        }
+
+        fn lease(&self) -> crate::gpu::GpuLease {
+            // SAFETY: `self.gpu` stays initialized until `Harness::drop`.
+            unsafe { crate::gpu::GpuLease::acquire_pinned(self.gpu.as_ptr() as *mut _) }
+                .expect("acquire test GPU lease")
+        }
+    }
+
+    impl Drop for Harness {
+        fn drop(&mut self) {
+            // SAFETY: all leases are dropped before `Harness`; closes test token.
+            unsafe {
+                crate::gpu::nv_rs_gpu_release_driver(self.gpu.as_mut_ptr());
+                let _ = fixture_pci_close(self.token);
+            }
+        }
+    }
+
+    fn seed_dma_rails(pmc: u32) {
+        // SAFETY: serialized kernel-unit process; resets dma-mock MMIO table.
+        unsafe {
+            fixture_mmio_disable();
+            fixture_mmio_enable();
+            fixture_mmio_set(u64::from(PMC_ENABLE_REG), pmc);
+            for (reg, val) in PWM.iter().zip(WRONG_PWM.iter()) {
+                fixture_mmio_set(u64::from(*reg), *val);
+            }
+            for (&reg, &val) in nv_rs_core::gpu::gp100_guard::VID_LINES
+                .iter()
+                .zip(SEEDED_VID.iter())
+            {
+                fixture_mmio_set(u64::from(reg), val);
+            }
+        }
+    }
+
+    fn assert_dma_rails_untouched(guard: &mut LockedGpuRegisters, label: &str) {
+        for (&reg, &seeded) in PWM.iter().zip(WRONG_PWM.iter()) {
+            assert_eq!(guard.read(reg).ok(), Some(seeded), "{label}: PWM {reg:#x}");
+        }
+        for (&reg, &seeded) in nv_rs_core::gpu::gp100_guard::VID_LINES
+            .iter()
+            .zip(SEEDED_VID.iter())
+        {
+            assert_eq!(guard.read(reg).ok(), Some(seeded), "{label}: VID {reg:#x}");
+        }
+    }
+
+    fn assert_dma_rails_restored(
+        guard: &mut LockedGpuRegisters,
+        window: &Window,
+        label: &str,
+    ) {
+        let mut vals = [0u32; gp100_guard::MAX_WATCHED];
+        let n = window.watched().len();
+        for (slot, watched) in vals[..n].iter_mut().zip(window.watched()) {
+            *slot = guard
+                .read(watched.register)
+                .unwrap_or_else(|e| panic!("{label}: read {:#x} failed: {e}", watched.register));
+        }
+        assert_eq!(
+            window.verify(&vals[..n]),
+            0,
+            "{label}: every watched PWM/VID field must match the snapshot"
+        );
+        assert_eq!(guard.read(PWM[0]).ok(), Some(SNAPSHOT_PWM.0[0]), "{label}: PWM[0]");
+        assert_eq!(guard.read(PWM[2]).ok(), Some(SNAPSHOT_PWM.0[2]), "{label}: PWM[2]");
+    }
+
+    #[test]
+    fn guard_trip_proves_stop_before_restoring_rails() {
+        let harness = Harness::new(base_irq_model(&WRONG_PWM, &SEEDED_VID, 0));
+        let window = test_window();
+        let guard = Guard::start(harness.lease(), harness.token, &window, 0, 0, false, 0)
+            .expect("virtual timer starts real Guard");
+        // SAFETY: serialized virtual-timer fixture queries and manual callback fire.
+        unsafe {
+            assert_eq!(fixture_nano_armed_last(), 1);
+            assert_eq!(fixture_nano_fire_last(), 0);
+            // Trip must not re-arm the timer.
+            assert_eq!(fixture_nano_armed_last(), 0);
+            assert_eq!(fixture_nano_fire_last(), -1);
+        }
+        assert_eq!(guard.latch().latched(), gp100_guard::state::TRIPPED);
+
+        let (ops, final_regs) = {
+            let slot = IRQ_MODEL.lock().unwrap();
+            let model = slot.as_ref().unwrap();
+            (model.ops.clone(), model.regs.clone())
+        };
+        let itfen_w = ops
+            .iter()
+            .position(|&(w, r, v, rc)| w && r == PMU_ITFEN && v == 0 && rc == 0)
+            .expect("ITFEN cleared");
+        let intr_w = ops
+            .iter()
+            .position(|&(w, r, v, rc)| w && r == PMU_INTR_CLEAR && v == u32::MAX && rc == 0)
+            .expect("INTR masked");
+        let pmc_w = ops
+            .iter()
+            .position(|&(w, r, v, rc)| {
+                w && r == PMC_ENABLE_REG && v & PMC_ENABLE_PMU_BIT == 0 && rc == 0
+            })
+            .expect("PMC_ENABLE PMU bit cleared");
+        let pmc_proof_r = ops
+            .iter()
+            .enumerate()
+            .position(|(i, &(w, r, v, rc))| {
+                i > pmc_w && !w && r == PMC_ENABLE_REG && v & PMC_ENABLE_PMU_BIT == 0 && rc == 0
+            })
+            .expect("PMC_ENABLE read-back proved PMU reset");
+        let first_rail_w = ops
+            .iter()
+            .position(|&(w, r, _, _)| w && is_rail_reg(r))
+            .expect("proven stop proceeds to rail restore writes");
+        assert!(itfen_w < intr_w && intr_w < pmc_w && pmc_w < pmc_proof_r);
+        assert!(
+            pmc_proof_r < first_rail_w,
+            "every rail write must follow the proven PMC_ENABLE read-back"
+        );
+        for reg in PWM {
+            assert!(
+                ops.iter().any(|&(w, r, _, rc)| w && r == reg && rc == 0),
+                "PWM {reg:#x} restored after proven stop"
+            );
+        }
+        for reg in nv_rs_core::gpu::gp100_guard::VID_LINES {
+            assert!(
+                ops.iter().any(|&(w, r, _, rc)| w && r == reg && rc == 0),
+                "VID {reg:#x} restored after proven stop"
+            );
+        }
+        // Verify exact snapshot values landed in the emulated register map (not just writes).
+        let mut final_vals = [0u32; gp100_guard::MAX_WATCHED];
+        let n = window.watched().len();
+        for (slot, watched) in final_vals[..n].iter_mut().zip(window.watched()) {
+            *slot = *final_regs
+                .get(&watched.register)
+                .unwrap_or_else(|| panic!("missing final register {:#x}", watched.register));
+        }
+        assert_eq!(
+            window.verify(&final_vals[..n]),
+            0,
+            "every restored PWM/VID register value must match the snapshot"
+        );
+        assert_eq!(final_regs.get(&PWM[0]).copied(), Some(SNAPSHOT_PWM.0[0]));
+        assert_eq!(final_regs.get(&PWM[2]).copied(), Some(SNAPSHOT_PWM.0[2]));
+        let bits = guard.retire();
+        assert_eq!(bits, gp100_guard::state::TRIPPED);
+    }
+
+    #[test]
+    fn guard_trip_unproven_stop_skips_every_rail_write() {
+        let cases: [(&str, fn(&mut IrqModel)); 7] = [
+            ("itfen_write_failed_even_if_pmc_reads_zero", |m| {
+                m.fail_write_itfen = true;
+                m.pmc_after_override = Some(0);
+            }),
+            ("intr_write_failed_even_if_pmc_reads_zero", |m| {
+                m.fail_write_intr = true;
+                m.pmc_after_override = Some(0);
+            }),
+            ("pmc_write_failed_even_if_pmc_reads_zero", |m| {
+                m.fail_write_pmc = true;
+                m.pmc_after_override = Some(0);
+            }),
+            ("pmc_readback_pmu_bit_still_set", |m| {
+                m.pmc_after_override = Some(PMC_ENABLE_PMU_BIT);
+            }),
+            ("pmc_readback_pri_fault_with_pmu_bit_clear", |m| {
+                m.pmc_after_override = Some(0xbad0_0000);
+            }),
+            ("pmc_readback_err_enodev", |m| {
+                m.pmc_after_err = Some(-19);
+            }),
+            ("pmc_rmw_read_pri_fault_aborts_before_write", |m| {
+                m.pmc_rmw_read_override = Some(0xbadf_5040);
+            }),
+        ];
+        for (name, configure) in cases {
+            let mut model = base_irq_model(&WRONG_PWM, &SEEDED_VID, 0);
+            configure(&mut model);
+            let harness = Harness::new(model);
+            let window = test_window();
+            let guard = Guard::start(harness.lease(), harness.token, &window, 0, 0, false, 0)
+                .unwrap_or_else(|e| panic!("{name}: Guard::start failed: {e}"));
+            // SAFETY: serialized virtual-timer fixture fire and armed query.
+            unsafe {
+                assert_eq!(fixture_nano_fire_last(), 0, "{name}: callback fired");
+                assert_eq!(fixture_nano_armed_last(), 0, "{name}: timer disarmed");
+            }
+            assert_eq!(
+                guard.latch().latched(),
+                gp100_guard::state::TRIP_UNPROVEN,
+                "{name}: must latch TRIP_UNPROVEN, never TRIPPED"
+            );
+            let ops = IRQ_MODEL.lock().unwrap().as_ref().unwrap().ops.clone();
+            assert!(
+                !ops.iter().any(|&(w, r, _, _)| w && is_rail_reg(r)),
+                "{name}: ZERO PWM/VID/trigger writes permitted on unproven stop"
+            );
+            if name == "pmc_rmw_read_pri_fault_aborts_before_write" {
+                assert!(
+                    !ops.iter().any(|&(w, r, _, _)| w && r == PMC_ENABLE_REG),
+                    "{name}: PRI fault word must never be masked and written back to PMC_ENABLE"
+                );
+            }
+            let bits = guard.retire();
+            assert_eq!(bits, gp100_guard::state::TRIP_UNPROVEN, "{name}");
+        }
+    }
+
+    #[test]
+    fn guard_restore_on_halt_unproven_latches_halted_and_trip_unproven() {
+        let mut model = base_irq_model(&SNAPSHOT_PWM.0, &SNAPSHOT_LINES, 0x10);
+        model.pmc_after_override = Some(PMC_ENABLE_PMU_BIT);
+        let harness = Harness::new(model);
+        let window = test_window();
+        let guard = Guard::start(harness.lease(), harness.token, &window, 0, 0, true, 0)
+            .expect("virtual timer starts real Guard");
+        // SAFETY: serialized virtual-timer fixture fire and armed query.
+        unsafe {
+            assert_eq!(fixture_nano_fire_last(), 0);
+            assert_eq!(fixture_nano_armed_last(), 0);
+        }
+        assert_eq!(
+            guard.latch().latched(),
+            gp100_guard::state::HALTED | gp100_guard::state::TRIP_UNPROVEN
+        );
+        let ops = IRQ_MODEL.lock().unwrap().as_ref().unwrap().ops.clone();
+        assert!(!ops.iter().any(|&(w, r, _, _)| w && is_rail_reg(r)));
+        let _ = guard.retire();
+    }
+
+    #[test]
+    fn check_and_stop_reconfirm_pmc_and_reset_pmu_rejects_pri_fault_scrub() {
+        // Subcase A: TRIP_UNPROVEN seen by Rtos::check() while reset_pmu fails -> no rail writes.
+        {
+            let mut model = base_irq_model(&WRONG_PWM, &SEEDED_VID, 0);
+            model.pmc_after_override = Some(PMC_ENABLE_PMU_BIT);
+            let harness = Harness::new(model);
+            let lease = harness.lease();
+            // SAFETY: serialized test lease; `reg_guard` dropped before `lease`.
+            let mut reg_guard = unsafe { lease.lock_register_io() }.expect("lock_register_io");
+            let mut rtos_storage =
+                RtosStorage::allocate(harness.token, &synthetic_wpr_image(0x5e00), 0x4000_0000)
+                    .expect("allocate");
+            seed_dma_rails(PMC_ENABLE_PMU_BIT);
+            // SAFETY: serialized dma-mock fault injection.
+            unsafe { fixture_mmio_fail_read(u64::from(PMC_ENABLE_REG)) };
+            let window = test_window();
+            let live_guard = Guard::start(harness.lease(), harness.token, &window, 0, 0, false, 0)
+                .expect("start guard");
+            // SAFETY: serialized virtual-timer fire.
+            assert_eq!(unsafe { fixture_nano_fire_last() }, 0);
+            assert_eq!(live_guard.latch().latched(), gp100_guard::state::TRIP_UNPROVEN);
+            {
+                let rtos = rtos_storage.get();
+                rtos.window = window;
+                rtos.snapshot = Some(SNAPSHOT_PWM);
+                rtos.running = true;
+                rtos.guard = Some(live_guard);
+                assert!(rtos.check(&mut reg_guard, 10).is_err());
+                assert_eq!(rtos.latched, gp100_guard::state::TRIP_UNPROVEN);
+                assert!(rtos.running);
+                assert!(rtos.safety_fault);
+                assert!(rtos.guard.is_none(), "current limitation: guard retired before failed reset");
+            }
+            // Inspect surviving emulated register state directly before disabling MMIO.
+            for (&reg, &seeded) in PWM.iter().zip(WRONG_PWM.iter()) {
+                // SAFETY: serialized dma-mock table query while MMIO is enabled.
+                assert_eq!(
+                    unsafe { fixture_mmio_get(u64::from(reg)) },
+                    seeded,
+                    "check() after TRIP_UNPROVEN + failed reset: PWM {reg:#x} untouched"
+                );
+            }
+            for (&reg, &seeded) in nv_rs_core::gpu::gp100_guard::VID_LINES
+                .iter()
+                .zip(SEEDED_VID.iter())
+            {
+                // SAFETY: serialized dma-mock table query while MMIO is enabled.
+                assert_eq!(
+                    unsafe { fixture_mmio_get(u64::from(reg)) },
+                    seeded,
+                    "check() after TRIP_UNPROVEN + failed reset: VID {reg:#x} untouched"
+                );
+            }
+            // SAFETY: serialized dma-mock cleanup.
+            unsafe { fixture_mmio_disable() };
+            drop(rtos_storage);
+            drop(reg_guard);
+            drop(lease);
+        }
+
+        // Subcase B: TRIPPED latched in hardirq, then PMC_ENABLE reverts to PMU running & reset
+        // fails -> Rtos::check() MUST NOT blindly restore rails.
+        {
+            let harness = Harness::new(base_irq_model(&WRONG_PWM, &SEEDED_VID, 0));
+            let lease = harness.lease();
+            // SAFETY: serialized test lease; `reg_guard` dropped before `lease`.
+            let mut reg_guard = unsafe { lease.lock_register_io() }.expect("lock_register_io");
+            let mut rtos_storage =
+                RtosStorage::allocate(harness.token, &synthetic_wpr_image(0x5e00), 0x4000_0000)
+                    .expect("allocate");
+            seed_dma_rails(PMC_ENABLE_PMU_BIT);
+            let window = test_window();
+            let live_guard = Guard::start(harness.lease(), harness.token, &window, 0, 0, false, 0)
+                .expect("start guard");
+            // SAFETY: serialized virtual-timer fire.
+            assert_eq!(unsafe { fixture_nano_fire_last() }, 0);
+            assert_eq!(live_guard.latch().latched(), gp100_guard::state::TRIPPED);
+            // Make PMU look running on process-context check, and make reset_pmu scrub fail with
+            // a PRI fault marker (0xbad0_0000 has bits 2:1 clear!).
+            // SAFETY: serialized dma-mock register seed.
+            unsafe { fixture_mmio_set(u64::from(PMU + 0x10c), 0xbad0_0000) };
+            {
+                let rtos = rtos_storage.get();
+                rtos.window = window;
+                rtos.snapshot = Some(SNAPSHOT_PWM);
+                rtos.running = true;
+                rtos.guard = Some(live_guard);
+                assert!(rtos.check(&mut reg_guard, 10).is_err());
+                assert_eq!(rtos.latched, gp100_guard::state::TRIPPED);
+                assert!(rtos.running, "PRI-fault scrub must not confirm reset");
+                assert!(rtos.safety_fault);
+            }
+            assert_dma_rails_untouched(&mut reg_guard, "check() after TRIPPED + PMU not reset");
+            drop(rtos_storage);
+            drop(reg_guard);
+            drop(lease);
+        }
+
+        // Subcase C: same TRIPPED re-confirmation inside Rtos::stop() when no check saw the latch.
+        {
+            let harness = Harness::new(base_irq_model(&WRONG_PWM, &SEEDED_VID, 0));
+            let lease = harness.lease();
+            // SAFETY: serialized test lease; `reg_guard` dropped before `lease`.
+            let mut reg_guard = unsafe { lease.lock_register_io() }.expect("lock_register_io");
+            let mut rtos_storage =
+                RtosStorage::allocate(harness.token, &synthetic_wpr_image(0x5e00), 0x4000_0000)
+                    .expect("allocate");
+            seed_dma_rails(PMC_ENABLE_PMU_BIT);
+            let window = test_window();
+            let live_guard = Guard::start(harness.lease(), harness.token, &window, 0, 0, false, 0)
+                .expect("start guard");
+            // SAFETY: serialized virtual-timer fire.
+            assert_eq!(unsafe { fixture_nano_fire_last() }, 0);
+            assert_eq!(live_guard.latch().latched(), gp100_guard::state::TRIPPED);
+            // SAFETY: serialized dma-mock register seed.
+            unsafe { fixture_mmio_set(u64::from(PMU + 0x10c), 0xbad0_0000) };
+            {
+                let rtos = rtos_storage.get();
+                rtos.window = window;
+                rtos.snapshot = Some(SNAPSHOT_PWM);
+                rtos.running = true;
+                rtos.guard = Some(live_guard);
+                assert!(rtos.stop(&mut reg_guard).is_err());
+                assert_eq!(rtos.latched, gp100_guard::state::TRIPPED);
+                assert!(rtos.running);
+                assert!(rtos.safety_fault);
+            }
+            assert_dma_rails_untouched(&mut reg_guard, "stop() after TRIPPED + PMU not reset");
+            drop(rtos_storage);
+            drop(reg_guard);
+            drop(lease);
+        }
+    }
+
+    #[test]
+    fn restore_after_tripped_direct_branch_and_stop_from_pmu_already_in_reset() {
+        // Covers BOTH `TRIPPED` and `TRIP_UNPROVEN` (where an earlier stop write failed, e.g.
+        // ITFEN, yet PMC_ENABLE bit 13 cleanly proves PMU held in reset and PMU+0x048 reads
+        // 0xbadf1201 while held in reset).
+        for (label, fail_itfen, expected_latch) in [
+            ("proven_trip", false, gp100_guard::state::TRIPPED),
+            ("unproven_itfen_but_pmc_clear", true, gp100_guard::state::TRIP_UNPROVEN),
+        ] {
+            let mut model = base_irq_model(&WRONG_PWM, &SEEDED_VID, 0);
+            if fail_itfen {
+                model.fail_write_itfen = true;
+                model.pmc_after_override = Some(0);
+            }
+            let harness = Harness::new(model);
+            let lease = harness.lease();
+            // SAFETY: serialized test lease; `reg_guard` dropped before `lease`.
+            let mut reg_guard = unsafe { lease.lock_register_io() }.expect("lock_register_io");
+            let mut rtos_storage =
+                RtosStorage::allocate(harness.token, &synthetic_wpr_image(0x5e00), 0x4000_0000)
+                    .expect("allocate");
+            // PMU held in reset on process-context BAR0: PMC_ENABLE bit 13 == 0 and PMU+0x048
+            // reads hardware reset fault marker 0xbadf1201.
+            seed_dma_rails(0);
+            // SAFETY: serialized dma-mock register seed.
+            unsafe {
+                fixture_mmio_set(u64::from(PMU_ITFEN), 0xbadf_1201);
+                fixture_mmio_set(u64::from(PMU + 0x040), 0);
+                fixture_mmio_set(u64::from(PMU + 0x10c), 0);
+            }
+            let window = test_window();
+            let live_guard = Guard::start(harness.lease(), harness.token, &window, 0, 0, false, 0)
+                .expect("start guard");
+            // SAFETY: serialized virtual-timer fire.
+            assert_eq!(unsafe { fixture_nano_fire_last() }, 0);
+            assert_eq!(live_guard.latch().latched(), expected_latch);
+            {
+                let rtos = rtos_storage.get();
+                rtos.window = window;
+                rtos.snapshot = Some(SNAPSHOT_PWM);
+                rtos.running = true;
+                rtos.guard = Some(live_guard);
+                // Direct branch of restore_after_tripped restores rails immediately while
+                // keeping `running` set so `stop()` still re-enables PMU for ACR unload.
+                assert!(rtos.check(&mut reg_guard, 10).is_err());
+                assert_eq!(rtos.latched, expected_latch);
+                assert!(rtos.running);
+            }
+            assert_dma_rails_restored(&mut reg_guard, &window, label);
+            {
+                let rtos = rtos_storage.get();
+                // `stop()` runs `reset_pmu`, which must succeed from PMU already in reset
+                // despite `PMU+0x048 == 0xbadf1201`, bringing bit 13 back up for ACR unload.
+                assert_eq!(
+                    rtos.stop(&mut reg_guard),
+                    Ok(()),
+                    "{label}: stop() must re-enable PMU from PMC bit 13 == 0"
+                );
+                assert!(!rtos.running);
+            }
+            assert_ne!(
+                reg_guard.read(PMC_ENABLE_REG).unwrap_or(0) & PMC_ENABLE_PMU_BIT,
+                0,
+                "{label}: PMC_ENABLE bit 13 re-enabled for ACR unload"
+            );
+            drop(rtos_storage);
+            drop(reg_guard);
+            drop(lease);
+        }
+    }
+
+    #[test]
+    fn trip_unproven_recovers_through_confirmed_reset_pmu() {
+        let mut model = base_irq_model(&WRONG_PWM, &SEEDED_VID, 0);
+        model.pmc_after_override = Some(PMC_ENABLE_PMU_BIT);
+        let harness = Harness::new(model);
+        let lease = harness.lease();
+        // SAFETY: serialized test lease; `reg_guard` dropped before `lease`.
+        let mut reg_guard = unsafe { lease.lock_register_io() }.expect("lock_register_io");
+        let mut rtos_storage =
+            RtosStorage::allocate(harness.token, &synthetic_wpr_image(0x5e00), 0x4000_0000)
+                .expect("allocate");
+        // PMU still running on process-context BAR0, but healthy so confirmed reset succeeds.
+        seed_dma_rails(PMC_ENABLE_PMU_BIT);
+        // SAFETY: serialized dma-mock register seed.
+        unsafe {
+            fixture_mmio_set(u64::from(PMU_ITFEN), 3);
+            fixture_mmio_set(u64::from(PMU + 0x040), 0);
+            fixture_mmio_set(u64::from(PMU + 0x10c), 0);
+        }
+        let window = test_window();
+        let live_guard = Guard::start(harness.lease(), harness.token, &window, 0, 0, false, 0)
+            .expect("start guard");
+        // SAFETY: serialized virtual-timer fire.
+        assert_eq!(unsafe { fixture_nano_fire_last() }, 0);
+        assert_eq!(live_guard.latch().latched(), gp100_guard::state::TRIP_UNPROVEN);
+        {
+            let rtos = rtos_storage.get();
+            rtos.window = window;
+            rtos.snapshot = Some(SNAPSHOT_PWM);
+            rtos.running = true;
+            rtos.guard = Some(live_guard);
+            assert!(rtos.check(&mut reg_guard, 10).is_err());
+            assert_eq!(rtos.latched, gp100_guard::state::TRIP_UNPROVEN);
+            assert!(!rtos.running, "confirmed fallback reset clears running");
+        }
+        assert_dma_rails_restored(&mut reg_guard, &window, "trip_unproven_confirmed_reset");
+        drop(rtos_storage);
+        drop(reg_guard);
+        drop(lease);
+    }
+
+    #[test]
+    fn reset_pmu_rejects_itfen_pri_fault_and_unconfirmed_pmc_readbacks() {
+        let harness = Harness::new(base_irq_model(&WRONG_PWM, &SEEDED_VID, 0));
+        let lease = harness.lease();
+        // SAFETY: serialized test lease; `reg_guard` dropped before `lease`.
+        let mut reg_guard = unsafe { lease.lock_register_io() }.expect("lock_register_io");
+        let mut rtos_storage =
+            RtosStorage::allocate(harness.token, &synthetic_wpr_image(0x5e00), 0x4000_0000)
+                .expect("allocate");
+        let window = test_window();
+        {
+            let rtos = rtos_storage.get();
+            rtos.window = window;
+            rtos.snapshot = Some(SNAPSHOT_PWM);
+        }
+
+        // Case 1: PRI fault on PMU+0x048 while PMU is running (bit 13 set) -> fail-closed.
+        seed_dma_rails(PMC_ENABLE_PMU_BIT);
+        // SAFETY: serialized dma-mock register seed.
+        unsafe { fixture_mmio_set(u64::from(PMU_ITFEN), 0xbadf_1201) };
+        {
+            let rtos = rtos_storage.get();
+            rtos.running = true;
+            rtos.safety_fault = false;
+            assert_eq!(rtos.retire_reset_and_restore(&mut reg_guard), Err(-5));
+            assert!(rtos.running);
+            assert!(rtos.safety_fault);
+        }
+        assert_dma_rails_untouched(&mut reg_guard, "pri_fault_on_itfen");
+
+        // Case 2: PMC_ENABLE bit 13 stays SET after clear write -> fail-closed (N1).
+        seed_dma_rails(PMC_ENABLE_PMU_BIT);
+        // SAFETY: serialized dma-mock fault injection keeping bit 13 forced set on write.
+        unsafe {
+            fixture_mmio_set(u64::from(PMU_ITFEN), 3);
+            fixture_mmio_halt_on_write(u64::from(PMC_ENABLE_REG), PMC_ENABLE_PMU_BIT);
+        }
+        {
+            let rtos = rtos_storage.get();
+            rtos.running = true;
+            rtos.safety_fault = false;
+            assert_eq!(rtos.retire_reset_and_restore(&mut reg_guard), Err(-5));
+            assert!(rtos.running);
+            assert!(rtos.safety_fault);
+        }
+        assert_dma_rails_untouched(&mut reg_guard, "pmc_bit13_stuck_set");
+
+        // Case 3: PMC_ENABLE bit 13 stays CLEAR on re-enable readback -> fail-closed (N1).
+        seed_dma_rails(0);
+        // Read 1: pmc_before (=0), Read 2: masked_write (=0), Read 3: post-enable check (=0).
+        // SAFETY: serialized dma-mock fault injection clearing bit 13 on the 3rd PMC read.
+        unsafe { fixture_mmio_after_reads(u64::from(PMC_ENABLE_REG), 3, 0) };
+        {
+            let rtos = rtos_storage.get();
+            rtos.running = true;
+            rtos.safety_fault = false;
+            assert_eq!(rtos.retire_reset_and_restore(&mut reg_guard), Err(-5));
+            assert!(rtos.running);
+            assert!(rtos.safety_fault);
+        }
+        assert_dma_rails_untouched(&mut reg_guard, "pmc_bit13_stuck_clear");
+
+        // Case 4 (N4): abort_hold_with_io latches TRIP_UNPROVEN (never TRIPPED) on failed reset.
+        seed_dma_rails(PMC_ENABLE_PMU_BIT);
+        // SAFETY: serialized dma-mock register seed forcing reset_pmu to fail on ITFEN.
+        unsafe { fixture_mmio_set(u64::from(PMU_ITFEN), 0xbadf_1201) };
+        {
+            let rtos = rtos_storage.get();
+            rtos.holding = true;
+            rtos.running = true;
+            rtos.latched = 0;
+            rtos.abort_hold_with_io(&mut reg_guard);
+            assert_eq!(rtos.latched, gp100_guard::state::TRIP_UNPROVEN);
+            assert!(rtos.running);
+        }
+        assert_dma_rails_untouched(&mut reg_guard, "abort_hold_with_io_failed_reset");
+
+        drop(rtos_storage);
+        drop(reg_guard);
+        drop(lease);
+    }
 }
